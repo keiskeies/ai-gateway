@@ -74,7 +74,7 @@ interface RouteInfo {
   id: string
   proxy_id: string
   lb_strategy: string
-  retry_policy: { max_retries: number; retry_on_error: string[]; backoff_ms: number }
+  retry_policy: { max_retries: number; retry_on_error: string[]; backoff_ms: number; stream_retry?: boolean }
   fallback?: string | null
   default_max_tokens?: number | null
   request_nonce?: boolean | null
@@ -212,6 +212,7 @@ function routeDraftFrom(r?: RouteInfo | null) {
       nonce: false,
       retries: 2,
       backoff: 500,
+      streamRetry: false,
       maxTokens: 4096,
       paramOverrides: '',
       headers: '',
@@ -224,6 +225,7 @@ function routeDraftFrom(r?: RouteInfo | null) {
     nonce: r.request_nonce ?? false,
     retries: r.retry_policy?.max_retries ?? 2,
     backoff: r.retry_policy?.backoff_ms ?? 500,
+    streamRetry: r.retry_policy?.stream_retry ?? false,
     maxTokens: r.default_max_tokens ?? 4096,
     paramOverrides: r.param_overrides && Object.keys(r.param_overrides).length
       ? JSON.stringify(r.param_overrides, null, 2)
@@ -586,6 +588,7 @@ export default function ModelDetail() {
           max_retries: routeDraft.retries,
           retry_on_error: ['RateLimit', 'ServerError', 'Timeout', 'ConnectionError'],
           backoff_ms: routeDraft.backoff,
+          stream_retry: routeDraft.streamRetry,
         },
         default_max_tokens: routeDraft.maxTokens,
         request_nonce: routeDraft.nonce,
@@ -776,6 +779,15 @@ export default function ModelDetail() {
                     <Field label={t(locale, 'retryAttempts')}>
                       <NumberInput size="xs" min={0} max={10} value={routeDraft.retries} onChange={value => editRouteDraft({ retries: Number(value) || 0 })} />
                     </Field>
+                    <div className="console-field console-form-full">
+                      <Switch
+                        size="xs"
+                        checked={routeDraft.streamRetry}
+                        label={t(locale, 'streamRetryToggle')}
+                        onChange={event => editRouteDraft({ streamRetry: event.currentTarget.checked })}
+                      />
+                      <div className="console-note">{t(locale, 'streamRetryToggleHint')}</div>
+                    </div>
                     <Field label={t(locale, 'backoffMs')}>
                       <NumberInput size="xs" min={100} value={routeDraft.backoff} onChange={value => editRouteDraft({ backoff: Number(value) || 100 })} />
                     </Field>

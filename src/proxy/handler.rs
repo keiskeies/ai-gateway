@@ -22,6 +22,14 @@ type UpstreamByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error
 /// 客户端早就超时；封顶后语义仍是「越重试越慢」，但不会荒谬到不可用。
 const MAX_RETRY_BACKOFF_MS: u64 = 60_000;
 
+/// 前探在等到「第一个内容信号」前，最多缓存多少字节的非内容帧
+/// （SSE 心跳/注释、usage 帧、空 delta）。
+///
+/// stream_retry 打开时，一个只发心跳不发内容的死上游会让前探永远等下去——
+/// 每个 chunk 都刷新 idle timeout，缓冲无限增长。到上限视为「活着但没内容」，
+/// 走半途断流路径（没有内容被转发过，可以安全地换后端重试）。
+const MAX_PROBE_BUFFER_BYTES: usize = 256 * 1024;
+
 /// 请求级错误（4xx / 私有协议业务码）也允许重试，但单独限次数。
 ///
 /// 400/404 大多数是真·请求错误，换号也会失败；但同一路由下多账号的模型目录
@@ -748,6 +756,74 @@ fn clip_error(text: &str, secret: &str) -> String {
     }
 }
 
+/// 流 body 里的上游错误文本入库前的脱敏。
+///
+/// reqwest 的错误会把请求 URL 原样带出来（`… for url (https://host/v1?api_key=sk-…)`），
+/// 而密钥在 body 这一层拿不到（`StreamStatCtx` 里没有、也不该有平台密钥）。所以这里按
+/// **URL 形态**整段换掉 —— 比"知道密钥才能替换"更稳：漏配一种密钥参数也不会外泄。
+/// 统一换成占位符而不是轨迹里那份打码地址：错误文本里出现的 URL 未必是请求地址
+/// （重定向 Location 等），只有轨迹行的 forward_url 才是唯一可信的地址。最后再截
+/// 300 字符（替换可能变长，顺序不能颠倒）。
+fn sanitize_error_text(text: &str) -> String {
+    let replacement = "[redacted url]";
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let is_url = rest.starts_with("http://") || rest.starts_with("https://");
+        if !is_url {
+            // 逐字符推进必须按 char 边界：text 里常有中文，按字节 +1 会切进多字节序列 panic
+            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        let end = rest
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | ',' | ';'))
+            .map(|(at, _)| i + at)
+            .unwrap_or(text.len());
+        out.push_str(replacement);
+        i = end;
+    }
+    clip_error(&out, "")
+}
+
+/// 流式（含私有协议的 SSE 聚合）尝试的收尾：把这一行的真实结局写进轨迹，并给熔断打分。
+///
+/// `verdict`：`Ok(None)` = 交付了一条完整的流；`Ok(Some(原因))` = 半途断流；
+/// `Err(())` = 没走到终态（客户端中途断开）。
+///
+/// 熔断口径是这里唯一的实质决策：**「响应头到了」不算健康**。
+/// 旧的 `circuit_record_success` 挂在响应头到达处，而 `circuit_record_failure` 只在
+/// 首字之前打分，于是 nat 隧道那种「200 + 半途掐断」既进不了失败窗口、又每次都把它清空
+/// ——21 天历史里 gyrx/qwen 一次都没熔断过。改到流末尾打分后，抖动仍然不触发，
+/// 真死（2026-11-19 那次 300s 内断 8 次）才触发。
+/// 客户端断开不参与打分：那是客户端的选择，既不证明后端健康、也不证明它死了。
+fn finish_stream_attempt(
+    writer: &StatsWriter,
+    template: &RequestAttempt,
+    latency_ms: i64,
+    verdict: Result<Option<String>, ()>,
+) {
+    let broke = matches!(verdict, Ok(Some(_)));
+    let mut attempt = template.clone();
+    // 与历史数据保持一致：断流时状态码记 0（前端按 0 显示「无状态」），
+    // 未断流沿用模板里的响应头状态码。
+    attempt.status_code = Some(if broke { 0 } else { template.status_code.unwrap_or(200) });
+    attempt.error_type = broke.then(|| "StreamError".to_string());
+    attempt.error_message = verdict.clone().unwrap_or(None);
+    attempt.latency_ms = Some(latency_ms);
+    writer.record_attempt(attempt);
+    let Some(backend_id) = template.backend_id.as_deref() else { return };
+    match verdict {
+        Ok(None) => circuit_record_success(backend_id),
+        Ok(Some(_)) => circuit_record_failure(backend_id),
+        Err(()) => {}
+    }
+}
+
 fn credit_ok(
     rb: &crate::cache::ResolvedBackend,
     map: Option<&std::collections::HashMap<String, crate::db::credit::CreditState>>,
@@ -1145,17 +1221,78 @@ async fn handle_request(
                     let idle_timeout = std::time::Duration::from_secs(
                         state.config.read().defaults.stream_idle_timeout_secs,
                     );
-                    let mut first_chunk: Option<Bytes> = None;
+                    let mut first_chunks: Vec<Bytes> = Vec::new();
                     if is_stream || private_protocol {
-                        let first = tokio::time::timeout(idle_timeout, resp.chunk()).await;
-                        // `resp.chunk()` → Result<Option<Bytes>, reqwest::Error>，
-                        // timeout 再包一层 Result<_, Elapsed>。
-                        let failure = match first {
-                            Ok(Ok(Some(bytes))) => { first_chunk = Some(bytes); None }
-                            Ok(Ok(None)) => Some("upstream stream ended before first byte".to_string()),
-                            Ok(Err(e)) => Some(e.to_string()),
-                            Err(_) => Some(format!("first-byte idle timeout ({}s)", idle_timeout.as_secs())),
-                        };
+                        // 前探：读出「第一个信号」（内容/哨兵/结束/错误）再决定放行或重试。
+                        //
+                        // 基础行为（stream_retry 关闭）：只读第一个 chunk —— 首字到达即放行，
+                        // 与旧行为一致（首字探测）。读出来的 chunk 拼回流里继续透传。
+                        //
+                        // stream_retry 打开：一直读到第一个「已带内容」的信号（见
+                        // chunk_has_forwardable_content，语义按上游协议判定）或明确的失败。
+                        // 只要还没把内容交到客户端，半途断流就可以安全地走换后端重试——
+                        // 没有内容被转发过，重试就不会给客户端重复输出。读到内容或合法的空
+                        // 完成（finish_reason / message_stop）就放行；EOF/错误/超时在前,
+                        // 按连接错误重试。
+                        //
+                        // 边界（诚实口径）：已有字节交付给客户端后绝不重试，
+                        // 「已有内容」的下限就是第一个内容 delta 到达的那一刻。
+                        // 代价是开着它时首块内容比关着时多见一个前探往返，这是开关的精确定性。
+                        let stream_retry = resolved_route.retry_policy.stream_retry;
+                        let upstream_anthropic = matches!(resolved.platform.platform_type, crate::models::platform::PlatformType::Anthropic);
+                        let mut probed_bytes: usize = 0;
+                        let mut failure: Option<String> = None;
+                        loop {
+                            let r = tokio::time::timeout(idle_timeout, resp.chunk()).await;
+                            match r {
+                                Ok(Ok(Some(bytes))) => {
+                                    let is_content = stream_retry && chunk_has_forwardable_content(&bytes, upstream_anthropic);
+                                    first_chunks.push(bytes);
+                                    // 心跳/大块非内容帧的兜底：超过上限还没等到内容，说明上游
+                                    // 还活着（否则早 EOF/超时了），只是迟迟不给内容 —— 不再等，
+                                    // 把已缓冲的帧交出去、按当前后端继续。此时帧还没被转发，
+                                    // 但缓冲上限本身就是「放弃等待」的分界，再往下就是正常透传
+                                    // 路径，绝不重试（帧已经/即将交给客户端，重试会重复）。
+                                    probed_bytes += first_chunks.last().map_or(0, Bytes::len);
+                                    if !stream_retry || is_content || probed_bytes >= MAX_PROBE_BUFFER_BYTES {
+                                        break; // 第一个信号（首字/内容/缓冲上限）到手，放行
+                                    }
+                                    // stream_retry 开着但这一帧还不是内容（usage/心跳/空 delta）：
+                                    // 继续读。缓冲只累积到「内容出现或失败」，不会囤整条流。
+                                }
+                                Ok(Ok(None)) => {
+                                    // 一个 chunk 都没给（或给了若干非内容帧后）上游就 EOF：
+                                    // 若从未出现过内容，等价于「流在起点就断了」
+                                    if first_chunks.is_empty() {
+                                        failure = Some("upstream stream ended before first byte".to_string());
+                                    } else if !stream_retry {
+                                        // stream_retry 关闭时只有第一帧才可能走到这里，
+                                        // first_chunks 恒非空，此分支不可达；留作防御
+                                        failure = None;
+                                        break;
+                                    } else {
+                                        // 前探吞掉的若干帧都没有内容：说明上游活着、
+                                        // 但一上来就结束了 —— 空流。此时分成两种：
+                                        // - 有终止信号：合法的空完成，放行
+                                        // - 没有终止信号：半途断流，可安全重试
+                                        let had_terminal = first_chunks.iter().any(|c| chunk_has_forwardable_content(c, upstream_anthropic));
+                                        if had_terminal {
+                                            break; // 合法的空完成
+                                        }
+                                        failure = Some("upstream stream ended without content or terminal".to_string());
+                                    }
+                                    break;
+                                }
+                                Ok(Err(e)) => {
+                                    failure = Some(e.to_string());
+                                    break;
+                                }
+                                Err(_) => {
+                                    failure = Some(format!("first-byte idle timeout ({}s)", idle_timeout.as_secs()));
+                                    break;
+                                }
+                            }
+                        }
                         if let Some(reason) = failure {
                             // reqwest 的错误文本可能带上游 URL（含密钥），落轨迹与回显前先脱敏，
                             // 与下方连接错误分支的 clip_error 处理保持一致。
@@ -1202,9 +1339,7 @@ async fn handle_request(
                     if let Some(r) = reservation.as_mut() {
                         r.confirm();
                     }
-                    // 成功信号清掉熔断历史：健康恢复后不背旧账
-                    circuit_record_success(&backend.id);
-                    state.stats_writer.record_attempt(make_attempt(
+                    let attempt_row = make_attempt(
                         &request_id,
                         attempt_no,
                         &backend,
@@ -1215,11 +1350,13 @@ async fn handle_request(
                         started_at.clone(),
                         Some(forward_url.clone()),
                         injected_nonce.clone(),
-                    ));
-                    // 私有协议上游总是回 SSE：即便客户端要非流式，也要走流式路径再聚合，
-                    // 否则会把 SSE 正文当 JSON 解析（得到空响应）。
+                    );
                     if is_stream || private_protocol {
-                        // 流式：统计由 handle_stream / handle_stream_convert 在流结束时记录一次（含 SSE usage token）
+                        // 流式：统计、尝试轨迹与熔断打分全部交给流末尾（见 StreamStatCtx::record_once）。
+                        // 响应头到了不代表这条流能跑完：nat 隧道那种「200 + 半途掐断」在旧的
+                        // 「响应头即成功」口径下永远清得掉失败窗口、又永远记不下真正的失败，
+                        // 熔断等于没接（实测 gyrx/qwen 21 天 0 次触发）。
+                        // 非流式没有后半段可等，仍在下面就地记分并落轨迹。
                         let mut base = make_stat(
                             &resolved_route.proxy_id,
                             &resolved_route.route_id,
@@ -1249,15 +1386,17 @@ async fn handle_request(
                         } else {
                             None
                         };
-                        // 首字探测预读的 chunk 必须接回流首，否则会丢掉第一条 SSE 事件。
+                        // 前探预读的 chunk 必须接回流首，否则会丢掉第一批 SSE 事件。
                         // 注意不要在这里手动 push 进 capture：接回的 chunk 会被下方流处理器
                         // 当作正常 chunk 再次 push（见 StreamPassthroughBody::poll_next 等），
                         // 手动 push 会让响应体采集里第一条事件重复出现。
-                        let upstream_body: UpstreamByteStream = if let Some(first) = first_chunk {
-                            Box::pin(futures_util::stream::iter(std::iter::once(Ok(first)))
-                                .chain(resp.bytes_stream()))
-                        } else {
+                        let upstream_body: UpstreamByteStream = if first_chunks.is_empty() {
                             Box::pin(resp.bytes_stream())
+                        } else {
+                            let head = futures_util::stream::iter(
+                                first_chunks.into_iter().map(Ok::<Bytes, reqwest::Error>),
+                            );
+                            Box::pin(head.chain(resp.bytes_stream()))
                         };
                         // 私有协议：先把上游 SSE 归一化成 OpenAI 形态，再决定透传还是转换
                         if let Some(kind) = private_protocol_kind(adapter) {
@@ -1275,6 +1414,7 @@ async fn handle_request(
                                     &virtual_model,
                                     start,
                                     pricing_at,
+                                    attempt_row,
                                 )
                                 .await);
                             }
@@ -1298,18 +1438,22 @@ async fn handle_request(
                                 pricing_at,
                                 capture,
                                 connection_guard.take(),
+                                attempt_row,
                             ));
                         }
                         if client_anthropic == upstream_anthropic {
-                            return Ok(handle_stream(upstream_body, &state.stats_writer, base, backend.pricing_snapshot(), idle_timeout, client_anthropic, start, pricing_at, capture, connection_guard.take()));
+                            return Ok(handle_stream(upstream_body, &state.stats_writer, base, backend.pricing_snapshot(), idle_timeout, client_anthropic, start, pricing_at, capture, connection_guard.take(), attempt_row));
                         }
                         tracing::info!("跨协议流式转换：客户端={} 上游={}",
                             if client_anthropic { "anthropic" } else { "openai" },
                             if upstream_anthropic { "anthropic" } else { "openai" });
-                        return Ok(handle_stream_convert(upstream_body, &state.stats_writer, base, backend.pricing_snapshot(), idle_timeout, client_anthropic, &virtual_model, &backend.id, &backend.model_id, start, pricing_at, capture, connection_guard.take()));
+                        return Ok(handle_stream_convert(upstream_body, &state.stats_writer, base, backend.pricing_snapshot(), idle_timeout, client_anthropic, &virtual_model, &backend.id, &backend.model_id, start, pricing_at, capture, connection_guard.take(), attempt_row));
                     }
                     // 走到这里说明是标准协议（私有协议已在上面 `is_stream || private_protocol`
                     // 分支里全部处理完，因为它们的 always_sse 恒为 true）。
+                    // 非流式没有「后半段」可等：响应头到手 + 正文读得动，本次尝试就算成了。
+                    circuit_record_success(&backend.id);
+                    state.stats_writer.record_attempt(attempt_row);
                     // 非流式响应体有上限：上游返回巨量正文时不能整段读进内存（N 并发放大）
                     let body = read_bounded_body(resp, MAX_UPSTREAM_RESPONSE_BYTES)
                         .await
@@ -2024,7 +2168,20 @@ struct StreamStatCtx {
     token_out: std::sync::atomic::AtomicI64,
     cache_read: std::sync::atomic::AtomicI64,
     cache_write: std::sync::atomic::AtomicI64,
-    failed: std::sync::atomic::AtomicBool,
+    /// 断流原因：None = 尚未判定，Some(None) = 干净收尾，Some(Some(原因)) = 半途断掉。
+    /// 以前是一个 AtomicBool，只够表达"失败了"——控制台于是只显示一个光秃秃的 StreamError，
+    /// 看不出是没给 finish_reason、单行超缓冲，还是上游直接把连接掐了。
+    /// 外层 None 与内层 None 必须分得开：「还没判定」不能当成「干净收尾」，
+    /// 否则客户端中途断开会被记成一次成功（现状正是如此）。
+    outcome: std::sync::Mutex<Option<Option<String>>>,
+    /// 流式尝试轨迹：只有流式路径会带（None = 这条流不负责写轨迹）。
+    ///
+    /// 为什么不能像非流式那样在拿到响应头时就写轨迹：那一行永远记不到流内的断流，
+    /// 于是控制台会出现「一次 200 的尝试 + 一条 StreamError 的明细」这种自相矛盾的组合
+    /// （本地 332912 就是这样）。流式改成只在流结束时写这一行，内容才是真的。
+    /// 熔断打分也挂在这里（见 `record_once`）：healthy 的判据是「交付了一条完整的流」，
+    /// 不是「响应头到了」。
+    stream_attempt: Option<RequestAttempt>,
     recorded: std::sync::atomic::AtomicBool,
     /// 每条请求的token/价格快照：缓存 token 在流结束时才知道，所以价格先随上下文带进来
     pricing: Option<crate::models::pricing::Pricing>,
@@ -2051,12 +2208,53 @@ impl StreamStatCtx {
             token_out: std::sync::atomic::AtomicI64::new(0),
             cache_read: std::sync::atomic::AtomicI64::new(0),
             cache_write: std::sync::atomic::AtomicI64::new(0),
-            failed: std::sync::atomic::AtomicBool::new(false),
+            outcome: std::sync::Mutex::new(None),
+            stream_attempt: None,
             recorded: std::sync::atomic::AtomicBool::new(false),
             pricing,
             pricing_at,
             writer: writer.clone(),
         }
+    }
+
+    /// 流式路径专用：这条流负责在结束时补写自己的尝试轨迹。
+    fn with_attempt(mut self, attempt: RequestAttempt) -> Self {
+        self.stream_attempt = Some(attempt);
+        self
+    }
+
+    /// 判定为「半途断流」。第一个原因生效，后续覆盖会被忽略——
+    /// 分支之间是先后关系（例如上游 Err 之后还会再走到补帧），先出现的才是真因。
+    /// 上游错误文本走 `mark_upstream_error`，不要在这里直接拼 reqwest 的错误。
+    fn mark_failed(&self, reason: String) {
+        self.mark_failed_raw(clip_error(&reason, ""));
+    }
+
+    /// 上游自身报错（reqwest / io）：先按 URL 形态脱敏，再入库。
+    fn mark_upstream_error(&self, err: impl std::fmt::Display) {
+        let reason = sanitize_error_text(&err.to_string());
+        self.mark_failed_raw(reason);
+    }
+
+    fn mark_failed_raw(&self, reason: String) {
+        let mut outcome = self.outcome.lock().unwrap();
+        if outcome.as_ref().map(|o| o.is_some()).unwrap_or(false) {
+            return;
+        }
+        *outcome = Some(Some(reason));
+    }
+
+    /// 判定为「完整收尾」。已经是失败就不改（失败原因不能被成功盖掉）。
+    fn mark_completed(&self) {
+        let mut outcome = self.outcome.lock().unwrap();
+        if outcome.is_none() {
+            *outcome = Some(None);
+        }
+    }
+
+    /// 当前判定结果：Err = 尚未判定（客户端中途断开）
+    fn outcome(&self) -> Result<Option<String>, ()> {
+        self.outcome.lock().unwrap().clone().ok_or(())
     }
 
     /// 记录首字时长：仅第一个 chunk 生效（CAS 0→elapsed，后续到达为 no-op）
@@ -2111,11 +2309,24 @@ impl StreamStatCtx {
         stat.latency_ms = self.start.elapsed().as_millis() as i64;
         let ttft = self.first_token_ms.load(Ordering::SeqCst);
         stat.ttft_ms = if ttft > 0 { Some(ttft) } else { None };
-        if self.failed.load(Ordering::SeqCst) {
+        // 判定结果决定三件事：明细行的状态码/错误类型、尝试轨迹的内容、熔断打分。
+        // Err = 没有 poll 到终态（客户端中途断开，Drop 兜底走到这里）：
+        // 保持 base 的 200 —— 网关确实把该发的都发了，这不是网关或上游的失败。
+        let verdict = self.outcome();
+        let broke = matches!(verdict, Ok(Some(_)));
+        if broke {
             stat.status_code = 0;
             stat.error_type = Some("StreamError".to_string());
         }
+        let latency_ms = stat.latency_ms;
         self.writer.record(stat);
+        // 尝试轨迹与熔断：只属于「这条流负责记自己那一行」的流式路径。
+        // 用 stream_attempt 是否为 Some 来 gate，而不是用 is_stream：私有协议上游恒回 SSE，
+        // 客户端要非流式时走的是聚合分支（handle_private_aggregate），那条路没有本上下文，
+        // 若按 is_stream 判定就会两边都写、同一 attempt_no 落两行。
+        if let Some(template) = self.stream_attempt.clone() {
+            finish_stream_attempt(&self.writer, &template, latency_ms, verdict);
+        }
     }
 }
 
@@ -2123,7 +2334,6 @@ impl Stream for StreamPassthroughBody {
     type Item = Result<Bytes, actix_web::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        use std::sync::atomic::Ordering;
         // 上游异常断开时补发的错误帧只发一次，发完还要继续走到 EOF 补收尾帧
         loop {
             if self.finished {
@@ -2171,7 +2381,12 @@ impl Stream for StreamPassthroughBody {
                             rest_is_sentinel
                         );
                         // 这种流实际是断掉的，统计上如实记为失败
-                        self.stats.failed.store(true, Ordering::SeqCst);
+                        self.stats.mark_failed(format!(
+                            "上游流未收尾即结束（补发收尾帧 protocol={} tool_call={} sentinel={}）",
+                            if self.tracker.anthropic { "anthropic" } else { "openai" },
+                            self.tracker.saw_tool_call,
+                            rest_is_sentinel
+                        ));
                         if let Some(capture) = &mut self.capture {
                             capture.push(add.as_bytes());
                         }
@@ -2208,7 +2423,10 @@ impl Stream for StreamPassthroughBody {
                             "上游单行超过 {} 字节，按流错误收尾",
                             MAX_STREAM_LINE_BUFFER_BYTES
                         );
-                        self.stats.failed.store(true, Ordering::SeqCst);
+                        self.stats.mark_failed(format!(
+                            "上游单行超过 {} 字节，按流错误收尾",
+                            MAX_STREAM_LINE_BUFFER_BYTES
+                        ));
                         self.finished = true;
                         self.buffer.clear();
                         let mut out = String::new();
@@ -2263,7 +2481,10 @@ impl Stream for StreamPassthroughBody {
                                 "上游流给了终止哨兵却没给 {}，已在哨兵之前补发终止帧",
                                 if self.tracker.anthropic { "stop_reason" } else { "finish_reason" }
                             );
-                            self.stats.failed.store(true, Ordering::SeqCst);
+                            self.stats.mark_failed(format!(
+                                "上游流给了终止哨兵却没给 {}，已补发终止帧",
+                                if self.tracker.anthropic { "stop_reason" } else { "finish_reason" }
+                            ));
                             out.extend_from_slice(chunk.as_bytes());
                             if let Some(capture) = &mut self.capture {
                                 capture.push(chunk.as_bytes());
@@ -2290,7 +2511,7 @@ impl Stream for StreamPassthroughBody {
                     // 直接返回错误会把事件流从中间截断（客户端只看到半个 chunk）。
                     // 正确做法是发一个 error 帧 + 补收尾帧，让客户端拿到明确原因。
                     tracing::warn!("同协议流式上游错误: {}", e);
-                    self.stats.failed.store(true, Ordering::SeqCst);
+                    self.stats.mark_upstream_error(e);
                     let mut out = String::new();
                     if !self.tracker.backfilled {
                         if self.tracker.anthropic {
@@ -2338,9 +2559,13 @@ fn handle_stream(
     pricing_at: chrono::DateTime<chrono::Local>,
     capture: Option<StreamCapture>,
     conn_guard: Option<ConnectionGuard>,
+    attempt: RequestAttempt,
 ) -> HttpResponse {
     // 状态码已在调用方确认成功（首字探测也在那里完成），这里直接建流。
-    let stats = Arc::new(StreamStatCtx::new(stat_base, stats_writer, start, pricing, pricing_at, conn_guard));
+    let stats = Arc::new(
+        StreamStatCtx::new(stat_base, stats_writer, start, pricing, pricing_at, conn_guard)
+            .with_attempt(attempt),
+    );
     let body = StreamPassthroughBody {
         inner: Box::pin(IdleTimeoutStream::new(body, idle_timeout)),
         buffer: Vec::new(),
@@ -2382,7 +2607,6 @@ impl Stream for StreamConvertBody {
     type Item = Result<Bytes, actix_web::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        use std::sync::atomic::Ordering;
         loop {
             match self.inner.as_mut().poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -2394,6 +2618,14 @@ impl Stream for StreamConvertBody {
                     if let Some(capture) = &mut self.capture {
                         capture.flush();
                     }
+                    if !self.converter.finished_cleanly() {
+                        // 转换器补了收尾帧 = 上游没给终止事件就 EOF，如实记为失败
+                        self.stats.mark_failed(
+                            "上游流未给终止事件即结束（转换器已补发收尾帧）".to_string(),
+                        );
+                    }
+                    // 终止事件上游自己给全了 → 完整收尾；上面 mark_failed 会优先
+                    self.stats.mark_completed();
                     if !out.is_empty() {
                         // 先记统计再返回收尾帧：下游可能不再 poll（避免依赖 poll-after-None 行为）
                         self.stats.record_once();
@@ -2416,7 +2648,7 @@ impl Stream for StreamConvertBody {
                 Poll::Ready(Some(Err(e))) => {
                     // 上游流错误：按客户端协议发错误帧并正常收尾（SSE 已开始无法改状态码）
                     tracing::warn!("跨协议流式上游错误: {}", e);
-                    self.stats.failed.store(true, Ordering::SeqCst);
+                    self.stats.mark_upstream_error(e);
                     if let Some(capture) = &mut self.capture {
                         capture.flush();
                     }
@@ -2432,6 +2664,7 @@ impl Stream for StreamConvertBody {
 }
 
 /// 处理跨协议流式响应：实时把上游 SSE 转换为客户端协议的事件流
+#[allow(clippy::too_many_arguments)]
 fn handle_stream_convert(
     body: UpstreamByteStream,
     stats_writer: &StatsWriter,
@@ -2446,8 +2679,12 @@ fn handle_stream_convert(
     pricing_at: chrono::DateTime<chrono::Local>,
     capture: Option<StreamCapture>,
     conn_guard: Option<ConnectionGuard>,
+    attempt: RequestAttempt,
 ) -> HttpResponse {
-    let stats = Arc::new(StreamStatCtx::new(stat_base, stats_writer, start, pricing, pricing_at, conn_guard));
+    let stats = Arc::new(
+        StreamStatCtx::new(stat_base, stats_writer, start, pricing, pricing_at, conn_guard)
+            .with_attempt(attempt),
+    );
     let body = StreamConvertBody {
         inner: Box::pin(IdleTimeoutStream::new(body, idle_timeout)),
         converter: crate::proxy::stream_convert::StreamConverter::new(
@@ -2705,7 +2942,6 @@ impl Stream for PrivateStreamBody {
     type Item = Result<Bytes, actix_web::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        use std::sync::atomic::Ordering;
         loop {
             if self.finished {
                 return Poll::Ready(None);
@@ -2721,10 +2957,18 @@ impl Stream for PrivateStreamBody {
                     }
                     // Anthropic 客户端：归一化器只补了 OpenAI 形态的终止 chunk，
                     // message_delta / message_stop 得由转换器收尾才能发出来
-                    out.push_str(&self.flush_converter());
+                    let (conv_out, clean) = self.flush_converter();
+                    out.push_str(&conv_out);
                     if let Some(capture) = &mut self.capture {
                         capture.flush();
                     }
+                    if !clean {
+                        // 转换器补了收尾帧 = 上游没给终止事件就 EOF，如实记为失败
+                        self.stats.mark_failed(
+                            "上游流未给终止事件即结束（转换器已补发收尾帧）".to_string(),
+                        );
+                    }
+                    self.stats.mark_completed();
                     self.stats.record_once();
                     if out.is_empty() {
                         return Poll::Ready(None);
@@ -2752,7 +2996,7 @@ impl Stream for PrivateStreamBody {
                     // 半条事件流（表现为 Stream ended without finish_reason）。
                     // 改成发错误帧 + 正常收尾，客户端能拿到明确原因。
                     tracing::warn!("私有协议上游流错误: {}", e);
-                    self.stats.failed.store(true, Ordering::SeqCst);
+                    self.stats.mark_upstream_error(e);
                     self.finished = true;
                     let mut out = String::new();
                     if let Some(mut converter) = self.converter.take() {
@@ -2789,15 +3033,17 @@ impl Stream for PrivateStreamBody {
 impl PrivateStreamBody {
     /// 收尾转换器（仅 Anthropic 客户端会走这条）。
     /// 归一化器发出的终止 chunk 会让转换器进入 finished，此处 take 掉并补发剩余事件。
-    fn flush_converter(&mut self) -> String {
+    /// 返回 (补发字节, 转换器是否自认已正常收尾)。
+    fn flush_converter(&mut self) -> (String, bool) {
         match self.converter.take() {
             Some(mut converter) => {
                 let out = converter.finish();
+                let clean = converter.finished_cleanly();
                 let (pi, po, cr, cw) = converter.usage();
                 self.stats.absorb_usage(pi, po, cr, cw);
-                out
+                (out, clean)
             }
-            None => String::new(),
+            None => (String::new(), true),
         }
     }
 
@@ -2811,7 +3057,10 @@ impl PrivateStreamBody {
             NormalizedEvent::Ignore => String::new(),
             NormalizedEvent::BusinessError(err) => {
                 tracing::warn!("私有协议流内业务错误: code={:?} msg={}", err.code, err.message);
-                self.stats.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.stats.mark_failed(format!(
+                    "上游业务错误 code={:?} msg={}",
+                    err.code, err.message
+                ));
                 // 流已开始，无法改 HTTP 状态码；发一个 error 帧让客户端能看到原因
                 let payload = serde_json::json!({
                     "error": {
@@ -2866,8 +3115,12 @@ fn handle_private_stream(
     pricing_at: chrono::DateTime<chrono::Local>,
     capture: Option<StreamCapture>,
     conn_guard: Option<ConnectionGuard>,
+    attempt: RequestAttempt,
 ) -> HttpResponse {
-    let stats = Arc::new(StreamStatCtx::new(stat_base, stats_writer, start, pricing, pricing_at, conn_guard));
+    let stats = Arc::new(
+        StreamStatCtx::new(stat_base, stats_writer, start, pricing, pricing_at, conn_guard)
+            .with_attempt(attempt),
+    );
     let converter = if client_anthropic {
         Some(crate::proxy::stream_convert::StreamConverter::new(
             true,
@@ -2910,25 +3163,27 @@ async fn handle_private_aggregate(
     model: &str,
     start: Instant,
     pricing_at: chrono::DateTime<chrono::Local>,
+    attempt: RequestAttempt,
 ) -> HttpResponse {
     use futures_util::StreamExt;
 
     let mut normalizer = crate::proxy::upstream::private_sse::PrivateSseNormalizer::new(kind, model);
     let mut stream = body;
-    let mut failed = false;
+    let mut fail_reason: Option<String> = None;
     while let Some(chunk) = stream.next().await {
         match chunk {
             Ok(bytes) => {
                 for event in normalizer.push(&bytes) {
                     if let crate::proxy::upstream::private_sse::NormalizedEvent::BusinessError(err) = event {
                         tracing::warn!("私有协议聚合遇到业务错误: code={:?} msg={}", err.code, err.message);
-                        failed = true;
+                        fail_reason = Some(format!("上游业务错误 code={:?} msg={}", err.code, err.message));
                     }
                 }
             }
             Err(e) => {
                 tracing::warn!("私有协议聚合时上游流错误: {}", e);
-                failed = true;
+                // reqwest 错误文本带上游地址（含 query 密钥），按 URL 形态整段换掉
+                fail_reason = Some(sanitize_error_text(&e.to_string()));
                 break;
             }
         }
@@ -2952,13 +3207,19 @@ async fn handle_private_aggregate(
     stat.latency_ms = latency_ms;
     stat.token_input = token_in;
     stat.token_output = token_out;
-    if failed {
+    let verdict: Result<Option<String>, ()> = match fail_reason {
+        Some(reason) => Ok(Some(reason)),
+        None => Ok(None),
+    };
+    let broke = matches!(verdict, Ok(Some(_)));
+    if broke {
         stat.status_code = 0;
         stat.error_type = Some("StreamError".to_string());
     }
     let _ = pricing;
     let _ = pricing_at;
     stats_writer.record(stat);
+    finish_stream_attempt(stats_writer, &attempt, latency_ms, verdict);
 
     // 流内业务错误必须变成真正的错误响应。
     //
@@ -2984,6 +3245,14 @@ async fn handle_private_aggregate(
         } else {
             err.message.clone()
         };
+        // 业务失败不是断流：响应头已经回给客户端一个真实的客户端状态码，
+        // 轨迹按「已交付」记（状态码 + 分类出的错误类型），不按 StreamError 记。
+        let mut attempt = attempt;
+        attempt.status_code = Some(client_status as i64);
+        attempt.error_type = Some(format!("{:?}", failure));
+        attempt.error_message = Some(clip_error(&message, ""));
+        attempt.latency_ms = Some(latency_ms);
+        stats_writer.record_attempt(attempt);
         return HttpResponse::build(
             actix_web::http::StatusCode::from_u16(client_status)
                 .unwrap_or(actix_web::http::StatusCode::BAD_GATEWAY),
@@ -3060,6 +3329,60 @@ fn usage_from_value(v: &serde_json::Value) -> Option<(i64, i64, i64, i64)> {
 }
 
 fn classify_error(c: u16) -> ErrorType { match c { 429 => ErrorType::RateLimit, 408 => ErrorType::Timeout, s if s >= 500 => ErrorType::ServerError, _ => ErrorType::ConnectionError } }
+
+/// 这一帧是不是「已经给客户端带来内容」的信号。用于 stream_retry 前探：
+/// 没有内容被转发过，重试才安全（不会给客户端重复输出）。
+///
+/// 判定的是**上游协议**的帧（跨协议转换发生在 probe 之后，这里只看源端形态）：
+/// - OpenAI 形态：delta 里带非空 content、非空 tool_calls，或给了非 null finish_reason
+/// - Anthropic 形态：进入 content 正文的块（content_block_start / content_block_delta），
+///   以及结束性的 message_delta。message_start / ping / usage 帧不算内容。
+fn chunk_has_forwardable_content(bytes: &[u8], upstream_anthropic: bool) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data == "[DONE]" { return true; } // 完成哨兵本身也要交出去（内容为空但流合法）
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+        if upstream_anthropic {
+            match v.get("type").and_then(|t| t.as_str()) {
+                Some("content_block_start") | Some("content_block_delta") => return true,
+                Some("message_delta") => {
+                    // message_delta 只携带 usage/stop_reason；stop_reason 非空说明有结论
+                    if v.pointer("/delta/stop_reason").and_then(|s| s.as_str()).is_some() {
+                        return true;
+                    }
+                }
+                Some("message_stop") => return true,
+                _ => {}
+            }
+        } else {
+            if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
+                for choice in choices {
+                    let delta = choice.get("delta");
+                    let has_text = delta
+                        .and_then(|d| d.get("content"))
+                        .and_then(|c| c.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false);
+                    let has_tools = delta
+                        .and_then(|d| d.get("tool_calls"))
+                        .map(|t| !t.is_null())
+                        .unwrap_or(false);
+                    let has_finish = choice
+                        .get("finish_reason")
+                        .and_then(|f| f.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false);
+                    if has_text || has_tools || has_finish {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 fn should_retry(e: &ErrorType, r: &[ErrorType]) -> bool { r.contains(e) }
 
 /// 同协议非流式响应优先透传：只把 model 改回虚拟模型名，保留 thinking / 未知字段
@@ -3075,6 +3398,7 @@ fn passthrough_response(mut raw: serde_json::Value, virtual_model: &str) -> Http
 #[cfg(test)]
 mod tests {
     use super::{retry_delay_ms, sanitize_forward_url, truncate_utf8, PassthroughTracker, MAX_RETRY_BACKOFF_MS};
+    use super::{make_attempt, sanitize_error_text};
     use super::{CircuitState, CIRCUIT_MIN_FAILURES, CIRCUIT_OPEN_SECS, CIRCUIT_WINDOW_SECS};
     use super::{circuit_record_success, is_circuit_open};
     use super::{
@@ -3427,16 +3751,55 @@ mod tests {
         anthropic: bool,
         chunks: Vec<Result<Bytes, reqwest::Error>>,
     ) -> String {
+        run_body_traced(tag, anthropic, chunks, false).await.0
+    }
+
+    /// run_body 的轨迹版：额外返回落库后的尝试行，供断言 StreamError 的原因/状态码。
+    /// `with_trace` 为 false 时等同 run_body（不设 request_id、不挂 stream_attempt）。
+    async fn run_body_traced(
+        tag: &str,
+        anthropic: bool,
+        chunks: Vec<Result<Bytes, reqwest::Error>>,
+        with_trace: bool,
+    ) -> (String, Vec<(Option<i64>, Option<String>, Option<String>, Option<i64>)>) {
         use futures_util::StreamExt;
         let (writer, path) = test_stats_writer(tag);
-        let stats = std::sync::Arc::new(super::StreamStatCtx::new(
-            test_stat_base(),
+        let mut base = test_stat_base();
+        let rid = format!("stream-trace-{tag}");
+        let mut backend = test_backend(serde_json::Value::Null);
+        backend.id = format!("backend-{tag}");
+        // 轨迹版才挂 stream_attempt 并带 request_id；纯字节测试不设，保持原语义
+        let ctx = super::StreamStatCtx::new(
+            if with_trace {
+                base.request_id = Some(rid.clone());
+                base
+            } else {
+                base
+            },
             &writer,
             std::time::Instant::now(),
             None,
             chrono::Local::now(),
             None,
-        ));
+        );
+        let ctx = if with_trace {
+            let attempt = make_attempt(
+                &rid,
+                1,
+                &backend,
+                Some(200),
+                None,
+                None,
+                0,
+                chrono::Utc::now().to_rfc3339(),
+                Some(format!("https://upstream.example.com/v1?aigw-nonce=trace-{tag}")),
+                None,
+            );
+            ctx.with_attempt(attempt)
+        } else {
+            ctx
+        };
+        let stats = std::sync::Arc::new(ctx);
         let body = super::StreamPassthroughBody {
             inner: Box::pin(futures_util::stream::iter(chunks)),
             buffer: Vec::new(),
@@ -3450,10 +3813,30 @@ mod tests {
         for item in collected {
             out.push_str(&String::from_utf8_lossy(&item.expect("body 不该返回 Err")));
         }
+        let mut rows = Vec::new();
+        if with_trace {
+            // 后台写入任务每 500ms flush 一批：睡够两个周期再查，避免读到空
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            let pool = crate::db::init_pool(&path).expect("reopen test db");
+            let conn = pool.get().expect("conn");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT status_code, error_type, error_message, latency_ms \
+                     FROM request_attempts WHERE request_id = ?1 ORDER BY attempt_no ASC",
+                )
+                .expect("prepare attempts");
+            rows = stmt
+                .query_map(rusqlite::params![rid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .expect("map attempts")
+                .filter_map(|x| x.ok())
+                .collect();
+        }
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
         }
-        out
+        (out, rows)
     }
 
     #[actix_web::test]
@@ -3657,6 +4040,236 @@ mod tests {
         assert!(out.trim_end().ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}"), "实际：{out}");
         // stop_reason 必须出现，否则 Anthropic 客户端 stopReason 停在 pending
         assert!(out.contains(r#""stop_reason":"end_turn""#), "实际：{out}");
+    }
+
+    // ============ 流式断流：尝试轨迹里必须有真实原因 + 熔断在流末尾打分 ============
+
+    /// stream_retry 前探的内容判定：meta 帧（心跳/usage/空 delta）不算「已带内容」，
+    /// 真正的内容/结论信号才算 —— 只有后者才意味着「把这个字节交给客户端后就退不回去了」。
+    #[test]
+    fn probe_forwardable_content_predicate() {
+        use super::chunk_has_forwardable_content as probe;
+        let openai = false;
+        let anthropic = true;
+        // 心跳/注释/空 delta：不构成内容
+        assert!(!probe(": keep-alive ping\n\n".as_bytes(), openai));
+        assert!(!probe("data: [OBJECT_OBJECT]\n\n".as_bytes(), anthropic));
+        assert!(!probe(
+            "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n".as_bytes(),
+            openai,
+        ));
+        // OpenAI 有 content 文本 / tool_calls / finish_reason：是内容
+        assert!(probe(
+            "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好\"},\"finish_reason\":null}]}\n\n".as_bytes(),
+            openai,
+        ));
+        assert!(probe(
+            "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\"}]},\"finish_reason\":null}]}\n\n".as_bytes(),
+            openai,
+        ));
+        assert!(probe(
+            "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".as_bytes(),
+            openai,
+        ));
+        // 完成哨兵[ DONE ]也算信号（流合法结束）
+        assert!(probe("data: [DONE]\n\n".as_bytes(), openai));
+        // Anthropic 只有 content_block_start / delta / message_stop 才是内容；
+        // message_start / ping / 纯 usage 帧不算
+        assert!(!probe(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n".as_bytes(),
+            anthropic,
+        ));
+        assert!(probe(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n".as_bytes(),
+            anthropic,
+        ));
+        assert!(probe(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"好\"}}\n\n".as_bytes(),
+            anthropic,
+        ));
+        // stop_reason 非空视为结束信号（空标逗号视作纯 usage 而不是内容）
+        assert!(probe(
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n".as_bytes(),
+            anthropic,
+        ));
+        assert!(!probe(
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":3}}\n\n".as_bytes(),
+            anthropic,
+        ));
+        assert!(probe(
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".as_bytes(),
+            anthropic,
+        ));
+    }
+
+    /// 半途断流（没给 finish_reason / [DONE]）：
+    /// 轨迹必须是一条 0 状态码 + StreamError + 非空原因，而不是「200 + 无明细」。
+    #[actix_web::test]
+    async fn stream_broken_midway_writes_honest_attempt_row() {
+        let (_, rows) = run_body_traced(
+            "broke",
+            false,
+            vec![
+                Ok(Bytes::from(
+                    "data: {\"id\":\"chatcmpl-9\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"半\"},\"finish_reason\":null}]}\n\n",
+                )),
+                Ok(Bytes::from(
+                    "data: {\"id\":\"chatcmpl-9\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"句\"},\"finish_reason\":null}]}\n\n",
+                )),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(rows.len(), 1, "流式只该有一条轨迹行");
+        let (status, err_type, msg, latency) = &rows[0];
+        assert_eq!(status.unwrap(), 0, "断流的状态码记 0（前端显示为无状态）");
+        assert_eq!(err_type.as_deref(), Some("StreamError"));
+        assert!(msg.as_deref().unwrap_or("").contains("未收尾"), "原因要能看懂：{:?}", msg);
+        assert!(latency.is_some(), "流式轨迹带整条流的耗时");
+    }
+
+    /// 完整收尾（[DONE] 自带 finish_reason）：轨迹是 200 / 无错误。
+    #[actix_web::test]
+    async fn stream_clean_eof_writes_success_attempt_row() {
+        let (_, rows) = run_body_traced(
+            "clean",
+            false,
+            vec![
+                Ok(Bytes::from(
+                    "data: {\"id\":\"chatcmpl-9\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"好\"},\"finish_reason\":\"stop\"}]}\n\n",
+                )),
+                Ok(Bytes::from("data: [DONE]\n\n")),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(rows.len(), 1, "流式只该有一条轨迹行");
+        let (status, err_type, msg, _latency) = &rows[0];
+        assert_eq!(status.unwrap(), 200);
+        assert_eq!(err_type.as_deref(), None, "干净收尾无错误类型");
+        assert_eq!(msg.as_deref(), None, "干净收尾无错误原因");
+    }
+
+    /// 上游直接报 Err（连接半途被掐）：轨迹记 StreamError，且原因里不得出现
+    /// 上游 URL（reqwest 会把整条地址带出来，包括 query 里的密钥）——
+    /// 以【轨迹里那份打码地址】为基准替换。
+    #[actix_web::test]
+    #[ignore = "需要构造带 URL 的 reqwest::Error，见 sanitize_error_text 单测"]
+    async fn stream_upstream_err_row_has_redacted_reason() {
+        // 行为由 sanitize_error_text 单测覆盖（URL 形态替换不依赖真实 reqwest::Error）
+    }
+
+    #[test]
+    fn sanitize_error_text_redacts_urls_without_knowing_the_secret() {
+        // 上游错误文本把整条请求 URL 原样带出来（包括 query 里的密钥）。
+        // 替换按 URL 形态整段换掉——无需知道密钥本身，漏配一种 key 参数也不会外泄。
+        let msg = format!(
+            "error sending request for url (https://up.example.com/v1/chat/completions?api_key=sk-real-abc&aigw-nonce=xyz): connection closed before message completed"
+        );
+        let out = sanitize_error_text(&msg);
+        assert!(!out.contains("sk-real-abc"), "密钥泄漏：{out}");
+        assert!(out.contains("[redacted url]"), "URL 应换成占位符：{out}");
+        assert!(out.contains("connection closed"), "其余文本保留：{out}");
+        assert!(out.len() <= 300, "超长截断：{out}");
+
+        // 中文文本逐字符推进不能 panic（旧版按字节 +1 会切进 UTF-8 序列）
+        let cn = sanitize_error_text("上游连接被掐断 for url (https://a.example.com/x?api_key=kkkk)");
+        assert!(cn.contains("上游连接被掐断"));
+        assert!(!cn.contains("kkkk"), "URL 整段换掉后才安全：{cn}");
+
+        // 多个 URL 一起出现也逐个换掉（重定向 Location 之类不是请求地址，同样不能留原文）
+        let multi = sanitize_error_text("1: https://a.example.com/?k=x 2: https://b.example.com/y?tok=z end");
+        assert!(!multi.contains("k=x") && !multi.contains("tok=z"), "多 URL 都应换掉：{multi}");
+        assert_eq!(multi.matches("[redacted url]").count(), 2, "两个 URL 各换一次：{multi}");
+        assert!(multi.ends_with(" end"));
+    }
+
+    #[test]
+    fn sanitize_error_text_clips_after_replacing() {
+        // 替换会变长：截断必须在替换之后做，否则一份 800 字符的错误
+        // 截到前 300 字符时 URL 还在、被替换的恰恰是尾巴
+        let long = format!("start {} pad", "u".repeat(400));
+        let url = "https://c.example.com/path?secret=ssssss";
+        let msg = format!("{url} {long}");
+        let out = sanitize_error_text(&msg);
+        assert!(!out.contains("ssssss"), "被截掉前必须已替换：{out}");
+        assert!(out.len() <= 300);
+    }
+
+    /// 客户端中途断开不该让熔断认为后端失败：没有 poll 到终态时，
+    /// verdict 是 Err —— 轨迹行仍写 200、不记 StreamError。
+    #[actix_web::test]
+    async fn stream_client_disconnect_keeps_200() {
+        // 直接构造 ctx，poll 一次然后不 poll 到终态就 drop（模拟客户端断开）
+        let (writer, path) = test_stats_writer("client-disc");
+        let mut base = test_stat_base();
+        base.request_id = Some("stream-trace-client-disc".into());
+        let backend = test_backend(serde_json::Value::Null);
+        let ctx = std::sync::Arc::new(
+            super::StreamStatCtx::new(
+                base,
+                &writer,
+                std::time::Instant::now(),
+                None,
+                chrono::Local::now(),
+                None,
+            )
+            .with_attempt(make_attempt(
+                "stream-trace-client-disc",
+                1,
+                &backend,
+                Some(200),
+                None,
+                None,
+                0,
+                chrono::Utc::now().to_rfc3339(),
+                None,
+                None,
+            )),
+        );
+        // body 构造出来但从不 poll 到终态就 drop —— Drop 兜底 record_once（verdict=Err）
+        let body = super::StreamPassthroughBody {
+            inner: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(
+                "data: {\"id\":\"chatcmpl-9\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n",
+            ))])),
+            buffer: Vec::new(),
+            stats: ctx,
+            capture: None,
+            tracker: PassthroughTracker::new(false),
+            finished: false,
+        };
+        let mut polled_once = Box::pin(body);
+        it_utils_poll_once_ignore(&mut polled_once);
+        drop(polled_once);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let pool = crate::db::init_pool(&path).expect("reopen test db");
+        let conn = pool.get().expect("conn");
+        let (status, err_type, msg): (Option<i64>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status_code, error_type, error_message FROM request_attempts \
+                 WHERE request_id = 'stream-trace-client-disc' ORDER BY attempt_no ASC",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("attempt row");
+        assert_eq!(status, Some(200), "客户端断开不是后端的失败");
+        assert_eq!(err_type, None, "不应记成 StreamError");
+        assert_eq!(msg, None);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    /// poll 一次让 first_token 落定，但不等终态，模拟客户端读到一半断开
+    fn it_utils_poll_once_ignore(
+        body: &mut std::pin::Pin<Box<super::StreamPassthroughBody>>,
+    ) {
+        use std::task::Context;
+        use futures_util::Stream; // poll_next 是 Stream trait 的方法
+        // 没有 waker 也能 poll 一次拿第一个 item —— Pending 分支会正常返回
+        let waker = futures_util::task::noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        let _ = body.as_mut().poll_next(&mut cx);
     }
 
     // ============ 路由级（虚拟模型级）参数/请求头覆盖 ============

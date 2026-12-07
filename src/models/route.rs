@@ -27,10 +27,20 @@ pub enum ErrorType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RetryPolicy {
     pub max_retries: u32,
     pub retry_on_error: Vec<ErrorType>,
     pub backoff_ms: u64,
+    /// V42：流式「首块内容之前」断流时的重试开关（默认关 = 行为与旧版一致）。
+    ///
+    /// 打开后，流式响应在前探阶段多等一个「内容信号」：上游在发出第一个可转发的内容
+    /// delta 之前就 EOF/报错（nat 隧道半途掐断的典型形态），网关把它当成一次失败的
+    /// 尝试，走与 StreamPreFirstByte 相同的换后端重试路径。这个开关的诚实边界是
+    /// 「没有内容推送给客户端就不会有重复输出」——一旦第一个 delta 交出去，重试
+    /// 必然造成重复，绝不触发。代价是首块内容会比关闭时多见一个前探往返的延迟。
+    #[serde(default)]
+    pub stream_retry: bool,
 }
 
 impl Default for RetryPolicy {
@@ -44,6 +54,7 @@ impl Default for RetryPolicy {
                 ErrorType::ConnectionError,
             ],
             backoff_ms: 500,
+            stream_retry: false,
         }
     }
 }

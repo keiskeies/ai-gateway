@@ -161,6 +161,12 @@ impl StreamConverter {
         std::mem::take(&mut self.out)
     }
 
+    /// 上游是否自行给了终止事件（message_stop / [DONE]）。
+    /// false = finish() 里补了收尾帧，说明上游在终止事件之前就 EOF 了。
+    pub fn finished_cleanly(&self) -> bool {
+        self.finished
+    }
+
     /// 上游未发 content_block_stop 时兜底收尾当前 thinking 块
     fn flush_stream_thinking(&mut self) {
         if let Some((_, text, signature)) = self.stream_thinking.take() {
