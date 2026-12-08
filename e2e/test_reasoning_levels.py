@@ -69,10 +69,19 @@ def _wait_route(api, stack, efforts: list[str], seconds: float = 10.0) -> dict:
     return route
 
 
-# 路由配置面板。策略 Select 与思考等级多选同时在 DOM 里，未打开的那个选项宽高为 0，
+# 路由配置面板（已并入虚拟模型的「设置」标签页）。
+# 策略 Select 与思考等级多选同时在 DOM 里，未打开的那个选项宽高为 0，
 # 所以点选项一律先按 getBoundingClientRect() 过滤可见项。
 PANEL = ".console-route-config"
 MULTI = f"{PANEL} .mantine-MultiSelect-input"
+
+
+def _open_settings_tab(page) -> None:
+    """模型详情默认停在「路由」页；路由配置现在在「设置」页（第 4 个 tab）。"""
+    page.locator(".console-tabs [role=tab]").nth(3).evaluate("el => el.click()")
+    page.wait_for_selector(MULTI, timeout=15000)
+
+
 # 「保存路由」按钮的定位表达式（注意是表达式，不是函数：_save 里直接内联取值）
 SAVE = """[...document.querySelectorAll('.console-route-actions button')]
     .find(b => b.textContent.trim() === '保存路由')"""
@@ -151,7 +160,7 @@ def _save(page) -> None:
 
 @pytest.fixture
 def reasoning_ui(console, api, mock_stack):
-    """带会话 Cookie 的浏览器，停在「路由配置」面板上。
+    """带会话 Cookie 的浏览器，停在「设置」页的路由配置面板上。
 
     `console` 与 `mock_stack` 用的是同一个 session 实例（同一个 `api`），所以页面上
     看到的就是这条用例刚建的那份虚拟模型。
@@ -159,7 +168,7 @@ def reasoning_ui(console, api, mock_stack):
     _enable_reasoning(api, mock_stack)
     page = console.new_page()
     console.goto(page, f"/models/{mock_stack['proxy']['id']}")
-    page.wait_for_selector(MULTI, timeout=15000)
+    _open_settings_tab(page)
     yield page
     page.close()
 
@@ -216,7 +225,7 @@ def test_clearing_default_effort_stops_injection(reasoning_ui, api, mock_stack, 
     page = reasoning_ui
     _set_efforts(api, mock_stack["route"]["id"], ["low", "high", "max"], "high")
     page.reload(wait_until="domcontentloaded")
-    page.wait_for_selector(MULTI, timeout=15000)
+    _open_settings_tab(page)
     _wait_default_value(page, "high")
 
     # 清空按钮是 Mantine 的 InputClearButton（CloseButton，class 带这个静态选择器）。

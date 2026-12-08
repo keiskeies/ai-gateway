@@ -760,9 +760,211 @@ export default function ModelDetail() {
       )}
 
       {tab === 'routing' && (
-        <>
-          <div className="console-model-layout">
-            <aside className="console-panel console-route-config" aria-label={t(locale, 'routeConfig')}>
+        <div className="console-model-layout">
+          <section className="console-panel console-patch">
+            <div className="console-panel-head">
+              <div className="console-panel-title">{t(locale, 'routeSpine')}</div>
+              <span className="console-panel-sub">{t(locale, 'backendsCount', String(backends.length))}</span>
+            </div>
+            <div className="console-panel-body">
+              {route ? (
+                <>
+                  <div className="console-patch-canvas">
+                    <div className="console-route-node">
+                      <div className="console-route-kicker">{t(locale, 'routeLabel')}</div>
+                      <div className="console-route-name">{strategyLabel(route.lb_strategy, locale)}</div>
+                      <div className="console-route-meta">
+                        {route.retry_policy?.max_retries ?? 0} {t(locale, 'retriesShort')} · {route.retry_policy?.backoff_ms ?? 0}ms<br />
+                        {t(locale, 'maxTokensShort')} {route.default_max_tokens ?? 4096}<br />
+                        {t(locale, 'backendsCount', String(backends.length))}
+                      </div>
+                    </div>
+                    <div className="console-patch-bus" />
+                    <div className="console-backend-stack">
+                      {orderedBackends.map((backend, index) => {
+                        const platform = platforms.find(item => item.id === backend.platform_id)
+                        return (
+                          <button
+                            type="button"
+                            key={backend.id}
+                            className={`console-backend-card${selectedBackend?.id === backend.id ? ' selected' : ''}${backend.status === 'Disabled' ? ' degraded' : ''}${dragIndex === index ? ' dragging' : ''}`}
+                            onClick={() => setSelectedBackendId(backend.id)}
+                            draggable
+                            title={t(locale, 'reorderHint')}
+                            aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+                            onDragStart={event => {
+                              setDragIndex(index)
+                              setOrderOverride(orderOverride ?? backends.map(item => item.id))
+                              event.dataTransfer.effectAllowed = 'move'
+                            }}
+                            onDragOver={event => {
+                              if (dragIndex === null || dragIndex === index) return
+                              event.preventDefault()
+                              moveBackend(dragIndex, index)
+                              setDragIndex(index)
+                            }}
+                            onDrop={event => event.preventDefault()}
+                            onDragEnd={() => {
+                              setDragIndex(null)
+                              if (orderOverride) void commitOrder(orderOverride)
+                            }}
+                            onKeyDown={event => {
+                              if (!event.altKey) return
+                              if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+                              event.preventDefault()
+                              const ids = moveBackend(index, index + (event.key === 'ArrowUp' ? -1 : 1))
+                              if (ids) void commitOrder(ids)
+                            }}
+                          >
+                            <IconGripVertical className="grip" size={13} aria-hidden />
+                            <span className="idx">{String(index + 1).padStart(2, '0')}</span>
+                            <span className="main">
+                              <span className="title">{platform?.name || backend.platform_id}</span>
+                              <span className="sub">{backend.model_id}</span>
+                            </span>
+                            <span className="weight">w{backend.weight}</span>
+                            <span className={`console-dot ${backendTone(backend)}`} />
+                          </button>
+                        )
+                      })}
+                      <button type="button" className="console-add-socket" onClick={openAddBackend}>
+                        <IconPlus size={13} /> {t(locale, 'addBackend').toUpperCase()}
+                      </button>
+                    </div>
+                  </div>
+                  {backends.length > 0 && (
+                    <div className="console-route-weight">
+                      <div className="console-meta-label">{t(locale, 'weightDistribution')}</div>
+                      <div className="console-weight-preview">
+                        {orderedBackends.map((backend, index) => (
+                          <span key={backend.id} style={{ flex: Math.max(1, backend.weight), opacity: 1 - index * 0.14 }} />
+                        ))}
+                      </div>
+                      <div className="console-weight-labels">{orderedBackends.map(backend => <span key={backend.id}>w{backend.weight}</span>)}</div>
+                    </div>
+                  )}
+                  <div className="console-patch-foot">
+                    <span>{t(locale, 'weightTotalValue', String(weightTotal))} · {t(locale, 'weightTotalHint')}</span>
+                    <span className={orderSaving ? 'saving' : ''}>
+                      {orderSaving ? t(locale, 'reorderSaving') : t(locale, 'reorderHint')}
+                    </span>
+                    <span>{t(locale, 'weightedSignal')}</span>
+                  </div>
+                </>
+              ) : (
+                <EmptyState
+                  title={t(locale, 'noBackendYet')}
+                  description={t(locale, 'noBackendYetDesc')}
+                  action={<Button size="xs" leftSection={<IconPlus size={14} />} onClick={openAddBackend}>{t(locale, 'addBackend')}</Button>}
+                />
+              )}
+            </div>
+          </section>
+
+          <aside
+            className="console-panel console-backend-inspector"
+            aria-label={selectedBackend ? t(locale, 'backendDetail') : t(locale, 'backends')}
+          >
+            <div className="console-panel-head">
+              <div className="console-panel-title">{selectedBackend ? t(locale, 'backendDetail') : t(locale, 'backends')}</div>
+              {selectedBackend && <StatusPill tone={backendTone(selectedBackend)}>{selectedBackend.status === 'Active' ? t(locale, 'modelStatusActive') : t(locale, 'modelStatusDisabled')}</StatusPill>}
+            </div>
+            {selectedBackend ? (
+              <div className="console-panel-body">
+                <div className="console-inspector-field"><span className="k">{t(locale, 'providerLabel')}</span><span className="v">{platforms.find(p => p.id === selectedBackend.platform_id)?.name || selectedBackend.platform_id}</span></div>
+                <div className="console-inspector-field"><span className="k">{t(locale, 'model')}</span><span className="v">{selectedBackend.model_id}</span></div>
+                <div className="console-inspector-field"><span className="k">{t(locale, 'weightLabel')}</span><span className="v">{selectedBackend.weight}</span></div>
+                <div className="console-inspector-field"><span className="k">{t(locale, 'priorityLabel')}</span><span className="v">{selectedBackend.priority}</span></div>
+                <div className="console-inspector-field"><span className="k">{t(locale, 'capabilities')}</span><span className="v"><span className="console-cap-list">{(selectedBackend.capabilities || []).length ? selectedBackend.capabilities.map(cap => <span className="console-cap" key={cap}>{cap}</span>) : '—'}</span></span></div>
+                <div className="console-inspector-field"><span className="k">{t(locale, 'reasoningLabel')}</span><span className="v">{optionLabel(REASONING_LABEL_KEYS, selectedBackend.reasoning_style, locale)}</span></div>
+                <div className="console-inspector-field"><span className="k">{t(locale, 'echoLabel')}</span><span className="v">{optionLabel(ECHO_LABEL_KEYS, selectedBackend.reasoning_echo, locale)}</span></div>
+                <div className="console-inspector-field"><span className="k">{t(locale, 'unknownParamsLabel')}</span><span className="v">{optionLabel(UNKNOWN_LABEL_KEYS, selectedBackend.unknown_params, locale)}</span></div>
+                {selectedBackend.param_overrides && Object.keys(selectedBackend.param_overrides).length > 0 && (
+                  <div className="console-advanced-row">
+                    <span>{t(locale, 'paramOverridesLabel')}</span>
+                    <span className="console-mono">{JSON.stringify(selectedBackend.param_overrides)}</span>
+                  </div>
+                )}
+                <div className="console-inspector-actions">
+                  <Button size="xs" variant="default" leftSection={<IconEdit size={13} />} onClick={() => openEditBackend(selectedBackend)}>{t(locale, 'edit')}</Button>
+                  <Button size="xs" variant="default" color="red" leftSection={<IconTrash size={13} />} onClick={() => setDeleteBackendTarget(selectedBackend)}>{t(locale, 'delete')}</Button>
+                </div>
+              </div>
+            ) : (
+              <EmptyState title={t(locale, 'selectBackend')} description={t(locale, 'selectBackendDesc')} />
+            )}
+          </aside>
+        </div>
+      )}
+
+      {tab === 'usage' && (
+        <div className="console-grid-main">
+          <section className="console-panel">
+            <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'openaiCurl')}</div><span className="console-panel-sub">cURL</span></div>
+            <div className="console-panel-body">
+              <pre className="code-block">{`curl http://localhost:${adminPort}/v1/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer <your-api-key>" \\
+  --data '{
+    "model": "${proxy.name}",
+    "messages": [{"role": "user", "content": "Hello"}],
+    "max_tokens": 100
+  }'`}</pre>
+            </div>
+          </section>
+          <section className="console-panel">
+            <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'anthropicCurl')}</div><span className="console-panel-sub">cURL</span></div>
+            <div className="console-panel-body">
+              <pre className="code-block">{`curl http://localhost:${adminPort}/v1/messages \\
+  -H "Content-Type: application/json" \\
+  -H "anthropic-version: 2023-06-01" \\
+  -H "x-api-key: <your-api-key>" \\
+  --data '{
+    "model": "${proxy.name}",
+    "max_tokens": 100,
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'`}</pre>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {tab === 'settings' && (
+        <div className="console-settings-grid-box">
+          <div className="console-settings-grid-col">
+            <section className="console-panel">
+              <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'modelIdentity')}</div><span className="console-panel-sub">{t(locale, 'publicId')}</span></div>
+              <div className="console-panel-body">
+                <Field label={t(locale, 'modelId')}>
+                  <TextInput
+                    size="xs"
+                    value={rename}
+                    onChange={event => setRename(event.currentTarget.value)}
+                    rightSection={<Button size="compact-sm" variant="default" loading={saving} onClick={() => void saveName()}>{t(locale, 'save')}</Button>}
+                  />
+                </Field>
+                <div className="console-note">
+                  {t(locale, 'renameModelHint')}
+                </div>
+              </div>
+            </section>
+            <section className="console-panel">
+              <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'dangerZone')}</div><span className="console-panel-sub">{t(locale, 'irreversible')}</span></div>
+              <div className="console-panel-body">
+                <div className="console-note warn">
+                  {t(locale, 'boundKeysNote', String(boundKeys.length))}
+                </div>
+                <div className="console-note warn">
+                  {t(locale, 'deleteHistoryLead')}
+                </div>
+                <div className="console-route-actions">
+                  <Button size="xs" color="red" leftSection={<IconTrash size={13} />} onClick={() => setDeleteModelOpen(true)}>{t(locale, 'deleteVirtualModel')}</Button>
+                </div>
+              </div>
+            </section>
+          </div>
+          <div className="console-settings-grid-col">
+            <section className="console-panel console-route-config" aria-label={t(locale, 'routeConfig')}>
               <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'routeConfig')}</div><span className="console-panel-sub">{t(locale, 'routeLabel')}</span></div>
               <div className="console-panel-body">
                 {route ? (
@@ -841,14 +1043,46 @@ export default function ModelDetail() {
                     </Field>
                     <div className="console-note">{t(locale, 'reasoningEffortsHint')}</div>
                     <div className="console-note">{t(locale, 'defaultEffortHint')}</div>
-                    <div className="console-field">
-                      <label>{t(locale, 'weightDistribution')}</label>
-                      <div className="console-weight-preview">
-                        {orderedBackends.map((backend, index) => (
-                          <span key={backend.id} style={{ flex: Math.max(1, backend.weight), opacity: 1 - index * 0.14 }} />
-                        ))}
-                      </div>
-                      <div className="console-weight-labels">{orderedBackends.map(backend => <span key={backend.id}>w{backend.weight}</span>)}</div>
+                  </>
+                ) : (
+                  <EmptyState
+                    title={t(locale, 'noRouteYet')}
+                    description={t(locale, 'noRouteYetDesc')}
+                    action={<Button size="xs" loading={saving} onClick={() => void createEmptyRoute()}>{t(locale, 'createRoute')}</Button>}
+                  />
+                )}
+              </div>
+            </section>
+            <section className="console-panel">
+              <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'forwardOverrides')}</div><span className="console-panel-sub">{t(locale, 'forwardOverridesSub')}</span></div>
+              <div className="console-panel-body">
+                {route ? (
+                  <>
+                    <div className="console-field console-form-full">
+                      <label>{t(locale, 'routeParamOverrides')}</label>
+                      <Textarea
+                        size="xs"
+                        autosize
+                        minRows={5}
+                        maxRows={12}
+                        value={routeDraft.paramOverrides}
+                        onChange={event => editRouteDraft({ paramOverrides: event.currentTarget.value })}
+                        placeholder='{"temperature": 0.2, "max_tokens": 8192}'
+                      />
+                      <div className="console-note">{t(locale, 'routeParamOverridesHint')}</div>
+                    </div>
+                    <div className="console-field console-form-full">
+                      <label>{t(locale, 'routeHeaders')}</label>
+                      <Textarea
+                        size="xs"
+                        autosize
+                        minRows={5}
+                        maxRows={10}
+                        value={routeDraft.headers}
+                        onChange={event => editRouteDraft({ headers: event.currentTarget.value })}
+                        placeholder='{"X-Trace": "abc", "Authorization": "Bearer sk-..."}'
+                      />
+                      <div className="console-note">{t(locale, 'routeHeadersHint')}</div>
                     </div>
                     <div className="console-route-actions">
                       <Button size="xs" loading={saving} onClick={() => void saveRoute()}>{t(locale, 'saveRoute')}</Button>
@@ -859,253 +1093,13 @@ export default function ModelDetail() {
                     </div>
                   </>
                 ) : (
-                  <EmptyState
-                    title={t(locale, 'noRouteYet')}
-                    description={t(locale, 'noRouteYetDesc')}
-                    action={<Button size="xs" loading={saving} onClick={() => void createEmptyRoute()}>{t(locale, 'createRoute')}</Button>}
-                  />
-                )}
-              </div>
-            </aside>
-
-            <section className="console-panel console-patch">
-              <div className="console-panel-head">
-                <div className="console-panel-title">{t(locale, 'routeSpine')}</div>
-                <span className="console-panel-sub">{t(locale, 'backendsCount', String(backends.length))}</span>
-              </div>
-              <div className="console-panel-body">
-                {route ? (
-                  <>
-                    <div className="console-patch-canvas">
-                      <div className="console-route-node">
-                        <div className="console-route-kicker">{t(locale, 'routeLabel')}</div>
-                        <div className="console-route-name">{strategyLabel(route.lb_strategy, locale)}</div>
-                        <div className="console-route-meta">
-                          {routeDraft.retries} {t(locale, 'retriesShort')} · {routeDraft.backoff}ms<br />
-                          {t(locale, 'maxTokensShort')} {routeDraft.maxTokens}<br />
-                          {t(locale, 'backendsCount', String(backends.length))}
-                        </div>
-                      </div>
-                      <div className="console-patch-bus" />
-                      <div className="console-backend-stack">
-                        {orderedBackends.map((backend, index) => {
-                          const platform = platforms.find(item => item.id === backend.platform_id)
-                          return (
-                            <button
-                              type="button"
-                              key={backend.id}
-                              className={`console-backend-card${selectedBackend?.id === backend.id ? ' selected' : ''}${backend.status === 'Disabled' ? ' degraded' : ''}${dragIndex === index ? ' dragging' : ''}`}
-                              onClick={() => setSelectedBackendId(backend.id)}
-                              draggable
-                              title={t(locale, 'reorderHint')}
-                              aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
-                              onDragStart={event => {
-                                setDragIndex(index)
-                                setOrderOverride(orderOverride ?? backends.map(item => item.id))
-                                event.dataTransfer.effectAllowed = 'move'
-                              }}
-                              onDragOver={event => {
-                                if (dragIndex === null || dragIndex === index) return
-                                event.preventDefault()
-                                moveBackend(dragIndex, index)
-                                setDragIndex(index)
-                              }}
-                              onDrop={event => event.preventDefault()}
-                              onDragEnd={() => {
-                                setDragIndex(null)
-                                if (orderOverride) void commitOrder(orderOverride)
-                              }}
-                              onKeyDown={event => {
-                                if (!event.altKey) return
-                                if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
-                                event.preventDefault()
-                                const ids = moveBackend(index, index + (event.key === 'ArrowUp' ? -1 : 1))
-                                if (ids) void commitOrder(ids)
-                              }}
-                            >
-                              <IconGripVertical className="grip" size={13} aria-hidden />
-                              <span className="idx">{String(index + 1).padStart(2, '0')}</span>
-                              <span className="main">
-                                <span className="title">{platform?.name || backend.platform_id}</span>
-                                <span className="sub">{backend.model_id}</span>
-                              </span>
-                              <span className="weight">w{backend.weight}</span>
-                              <span className={`console-dot ${backendTone(backend)}`} />
-                            </button>
-                          )
-                        })}
-                        <button type="button" className="console-add-socket" onClick={openAddBackend}>
-                          <IconPlus size={13} /> {t(locale, 'addBackend').toUpperCase()}
-                        </button>
-                      </div>
-                    </div>
-                    <div className="console-patch-foot">
-                      <span>{t(locale, 'weightTotalValue', String(weightTotal))} · {t(locale, 'weightTotalHint')}</span>
-                      <span className={orderSaving ? 'saving' : ''}>
-                        {orderSaving ? t(locale, 'reorderSaving') : t(locale, 'reorderHint')}
-                      </span>
-                      <span>{t(locale, 'weightedSignal')}</span>
-                    </div>
-                  </>
-                ) : (
-                  <EmptyState
-                    title={t(locale, 'noBackendYet')}
-                    description={t(locale, 'noBackendYetDesc')}
-                    action={<Button size="xs" leftSection={<IconPlus size={14} />} onClick={openAddBackend}>{t(locale, 'addBackend')}</Button>}
-                  />
+                  <div className="console-note">
+                    {t(locale, 'forwardOverridesNoRoute')}
+                  </div>
                 )}
               </div>
             </section>
-
-            <aside
-              className="console-panel console-backend-inspector"
-              aria-label={selectedBackend ? t(locale, 'backendDetail') : t(locale, 'backends')}
-            >
-              <div className="console-panel-head">
-                <div className="console-panel-title">{selectedBackend ? t(locale, 'backendDetail') : t(locale, 'backends')}</div>
-                {selectedBackend && <StatusPill tone={backendTone(selectedBackend)}>{selectedBackend.status === 'Active' ? t(locale, 'modelStatusActive') : t(locale, 'modelStatusDisabled')}</StatusPill>}
-              </div>
-              {selectedBackend ? (
-                <div className="console-panel-body">
-                  <div className="console-inspector-field"><span className="k">{t(locale, 'providerLabel')}</span><span className="v">{platforms.find(p => p.id === selectedBackend.platform_id)?.name || selectedBackend.platform_id}</span></div>
-                  <div className="console-inspector-field"><span className="k">{t(locale, 'model')}</span><span className="v">{selectedBackend.model_id}</span></div>
-                  <div className="console-inspector-field"><span className="k">{t(locale, 'weightLabel')}</span><span className="v">{selectedBackend.weight}</span></div>
-                  <div className="console-inspector-field"><span className="k">{t(locale, 'priorityLabel')}</span><span className="v">{selectedBackend.priority}</span></div>
-                  <div className="console-inspector-field"><span className="k">{t(locale, 'capabilities')}</span><span className="v"><span className="console-cap-list">{(selectedBackend.capabilities || []).length ? selectedBackend.capabilities.map(cap => <span className="console-cap" key={cap}>{cap}</span>) : '—'}</span></span></div>
-                  <div className="console-inspector-field"><span className="k">{t(locale, 'reasoningLabel')}</span><span className="v">{optionLabel(REASONING_LABEL_KEYS, selectedBackend.reasoning_style, locale)}</span></div>
-                  <div className="console-inspector-field"><span className="k">{t(locale, 'echoLabel')}</span><span className="v">{optionLabel(ECHO_LABEL_KEYS, selectedBackend.reasoning_echo, locale)}</span></div>
-                  <div className="console-inspector-field"><span className="k">{t(locale, 'unknownParamsLabel')}</span><span className="v">{optionLabel(UNKNOWN_LABEL_KEYS, selectedBackend.unknown_params, locale)}</span></div>
-                  {selectedBackend.param_overrides && Object.keys(selectedBackend.param_overrides).length > 0 && (
-                    <div className="console-advanced-row">
-                      <span>{t(locale, 'paramOverridesLabel')}</span>
-                      <span className="console-mono">{JSON.stringify(selectedBackend.param_overrides)}</span>
-                    </div>
-                  )}
-                  <div className="console-inspector-actions">
-                    <Button size="xs" variant="default" leftSection={<IconEdit size={13} />} onClick={() => openEditBackend(selectedBackend)}>{t(locale, 'edit')}</Button>
-                    <Button size="xs" variant="default" color="red" leftSection={<IconTrash size={13} />} onClick={() => setDeleteBackendTarget(selectedBackend)}>{t(locale, 'delete')}</Button>
-                  </div>
-                </div>
-              ) : (
-                <EmptyState title={t(locale, 'selectBackend')} description={t(locale, 'selectBackendDesc')} />
-              )}
-            </aside>
           </div>
-        </>
-      )}
-
-      {tab === 'usage' && (
-        <div className="console-grid-main">
-          <section className="console-panel">
-            <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'openaiCurl')}</div><span className="console-panel-sub">cURL</span></div>
-            <div className="console-panel-body">
-              <pre className="code-block">{`curl http://localhost:${adminPort}/v1/chat/completions \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer <your-api-key>" \\
-  --data '{
-    "model": "${proxy.name}",
-    "messages": [{"role": "user", "content": "Hello"}],
-    "max_tokens": 100
-  }'`}</pre>
-            </div>
-          </section>
-          <section className="console-panel">
-            <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'anthropicCurl')}</div><span className="console-panel-sub">cURL</span></div>
-            <div className="console-panel-body">
-              <pre className="code-block">{`curl http://localhost:${adminPort}/v1/messages \\
-  -H "Content-Type: application/json" \\
-  -H "anthropic-version: 2023-06-01" \\
-  -H "x-api-key: <your-api-key>" \\
-  --data '{
-    "model": "${proxy.name}",
-    "max_tokens": 100,
-    "messages": [{"role": "user", "content": "Hello"}]
-  }'`}</pre>
-            </div>
-          </section>
-        </div>
-      )}
-
-      {tab === 'settings' && (
-        <div className="console-settings-grid-box">
-          <div className="console-settings-grid-col">
-            <section className="console-panel">
-              <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'modelIdentity')}</div><span className="console-panel-sub">{t(locale, 'publicId')}</span></div>
-              <div className="console-panel-body">
-                <Field label={t(locale, 'modelId')}>
-                  <TextInput
-                    size="xs"
-                    value={rename}
-                    onChange={event => setRename(event.currentTarget.value)}
-                    rightSection={<Button size="compact-sm" variant="default" loading={saving} onClick={() => void saveName()}>{t(locale, 'save')}</Button>}
-                  />
-                </Field>
-                <div className="console-note">
-                  {t(locale, 'renameModelHint')}
-                </div>
-              </div>
-            </section>
-            <section className="console-panel">
-              <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'dangerZone')}</div><span className="console-panel-sub">{t(locale, 'irreversible')}</span></div>
-              <div className="console-panel-body">
-                <div className="console-note warn">
-                  {t(locale, 'boundKeysNote', String(boundKeys.length))}
-                </div>
-                <div className="console-note warn">
-                  {t(locale, 'deleteHistoryLead')}
-                </div>
-                <div className="console-route-actions">
-                  <Button size="xs" color="red" leftSection={<IconTrash size={13} />} onClick={() => setDeleteModelOpen(true)}>{t(locale, 'deleteVirtualModel')}</Button>
-                </div>
-              </div>
-            </section>
-          </div>
-          <section className="console-panel">
-            <div className="console-panel-head"><div className="console-panel-title">{t(locale, 'forwardOverrides')}</div><span className="console-panel-sub">{t(locale, 'forwardOverridesSub')}</span></div>
-            <div className="console-panel-body">
-              {route ? (
-                <>
-                  <div className="console-field console-form-full">
-                    <label>{t(locale, 'routeParamOverrides')}</label>
-                    <Textarea
-                      size="xs"
-                      autosize
-                      minRows={5}
-                      maxRows={12}
-                      value={routeDraft.paramOverrides}
-                      onChange={event => editRouteDraft({ paramOverrides: event.currentTarget.value })}
-                      placeholder='{"temperature": 0.2, "max_tokens": 8192}'
-                    />
-                    <div className="console-note">{t(locale, 'routeParamOverridesHint')}</div>
-                  </div>
-                  <div className="console-field console-form-full">
-                    <label>{t(locale, 'routeHeaders')}</label>
-                    <Textarea
-                      size="xs"
-                      autosize
-                      minRows={5}
-                      maxRows={10}
-                      value={routeDraft.headers}
-                      onChange={event => editRouteDraft({ headers: event.currentTarget.value })}
-                      placeholder='{"X-Trace": "abc", "Authorization": "Bearer sk-..."}'
-                    />
-                    <div className="console-note">{t(locale, 'routeHeadersHint')}</div>
-                  </div>
-                  <div className="console-route-actions">
-                    <Button size="xs" loading={saving} onClick={() => void saveRoute()}>{t(locale, 'saveRoute')}</Button>
-                    <Button size="xs" variant="default" onClick={() => {
-                      routeDraftTouched.current = false
-                      setRouteDraft(routeDraftFrom(route))
-                    }}>{t(locale, 'discardChanges')}</Button>
-                  </div>
-                </>
-              ) : (
-                <div className="console-note">
-                  {t(locale, 'forwardOverridesNoRoute')}
-                </div>
-              )}
-            </div>
-          </section>
         </div>
       )}
 
