@@ -217,6 +217,47 @@ pub fn list_backends_by_route(pool: &DbPool, route_id: &str) -> AppResult<Vec<Ba
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+/// 虚拟模型的能力徽标 = 各后端能力的交集；没有后端时为空。
+///
+/// 单个后端的能力 = 模型目录行登记的（按 catalog_key + model_id 关联，与价格同一口径）
+/// ∪ 后端自己手工标记的（后端编辑器里的「能力」多选）。两处都算数：只在目录里勾过、
+/// 或只在后端上勾过，用户都该在虚拟模型上看到自己配的东西——`/v1/models` 与控制台
+/// 徽标共用这一份，免得两边报的能力不一样。
+pub fn capabilities_for_backends(pool: &DbPool, backends: &[Backend]) -> AppResult<Vec<crate::models::model::Capability>> {
+    use crate::models::model::Capability;
+    use std::collections::HashSet;
+
+    if backends.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = pool.get().map_err(|e| crate::error::AppError::Internal(e.to_string()))?;
+    let mut stmt = conn.prepare(
+        "SELECT m.capabilities FROM backends b \
+         LEFT JOIN platforms p ON p.id = b.platform_id \
+         LEFT JOIN models m ON m.catalog_key = p.catalog_key AND m.model_id = b.model_id \
+         WHERE b.id = ?1",
+    )?;
+    let mut intersection: Option<HashSet<Capability>> = None;
+    for backend in backends {
+        let mut caps: HashSet<Capability> =
+            backend.capabilities.iter().filter_map(|c| Capability::parse(c)).collect();
+        let raw: Option<String> = stmt.query_row([&backend.id], |r| r.get(0)).ok().flatten();
+        if let Some(raw) = raw {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+                caps.extend(list.iter().filter_map(|c| Capability::parse(c)));
+            }
+        }
+        intersection = Some(match intersection {
+            None => caps,
+            Some(prev) => prev.intersection(&caps).cloned().collect(),
+        });
+    }
+    let mut out: Vec<Capability> = intersection.map(|set| set.into_iter().collect()).unwrap_or_default();
+    // HashSet 的迭代次序不固定：按名字排序，徽标才不会每次刷新换位置
+    out.sort_by_key(|c| c.as_str());
+    Ok(out)
+}
+
 pub fn add_backend(pool: &DbPool, route_id: &str, req: &CreateBackendRequest) -> AppResult<Backend> {
     let id = uuid::Uuid::new_v4().to_string();
     let conn = pool.get().map_err(|e| crate::error::AppError::Internal(e.to_string()))?;
@@ -456,6 +497,79 @@ mod tests {
         let read = get(&pool, &route_id).expect("after clear");
         assert_eq!(read.default_effort, None);
         assert_eq!(read.reasoning_efforts, vec!["low", "high", "max"]);
+
+        cleanup_db(&path);
+    }
+
+    /// 能力徽标 = 各后端能力的交集；单个后端 = 模型目录行（catalog_key + model_id）∪ 后端手工标记。
+    /// 这条口径同时供 `/v1/models` 与控制台使用：以前按 `models.id` 去查 `backends.model_id`，
+    /// 永远查不到，徽标恒为空，公开端点也因此整块不报 reasoning。
+    #[test]
+    fn capabilities_intersect_across_backends_and_union_catalog_with_backend_flags() {
+        let (pool, path) = test_db();
+        let proxy = crate::db::proxy::create(&pool, &CreateProxyRequest { name: "cap-model".into() })
+            .expect("create proxy");
+        let platform = crate::db::platform::create(&pool, &CreatePlatformRequest {
+            name: "plat-cap".into(), platform_type: PlatformType::OpenAI,
+            base_url: "http://127.0.0.1:3/v1".into(), api_key: "sk-cap".into(),
+            organization: None, custom_headers: serde_json::Value::Null,
+            credit_budget: None, credit_window: None,
+            credit_unit: None,
+            adapter: None,
+            login_attempt: None,
+        }).expect("create platform");
+        crate::db::model::create(&pool, &CreateModelRequest {
+            platform_id: platform.id.clone(),
+            model_id: "gpt-test".into(),
+            display_name: "GPT Test".into(),
+            max_tokens: 4096, context_window: 8192,
+            input_price: None, output_price: None,
+            credit_price: None, credit_multiplier: None,
+            cache_read_price: None, cache_write_price: None,
+            peak_pricing: None,
+            capabilities: vec![Capability::Vision, Capability::Tool],
+        }).expect("create model row");
+
+        let backend = |model_id: &str, priority: u32, capabilities: Vec<&str>| CreateBackendRequest {
+            platform_id: platform.id.clone(),
+            model_id: model_id.into(),
+            weight: 1, priority, max_concurrent: None,
+            capabilities: capabilities.into_iter().map(str::to_string).collect(),
+            param_overrides: serde_json::json!({}),
+            unknown_params: UnknownParams::Auto,
+            reasoning_style: ReasoningStyle::Auto,
+            reasoning_echo: ReasoningEcho::default(),
+        };
+        let route = create(&pool, &proxy.id, &CreateRouteRequest {
+            lb_strategy: LBStrategy::RoundRobin,
+            retry_policy: RetryPolicy::default(),
+            fallback: None,
+            default_max_tokens: None,
+            request_nonce: false,
+            param_overrides: serde_json::json!({}),
+            headers: serde_json::json!({}),
+            reasoning_efforts: vec![],
+            default_effort: None,
+            backends: vec![
+                backend("gpt-test", 0, vec![]),
+                // 目录里没有这个模型行：这一侧的能力只来自后端手工标记
+                backend("missing-model", 1, vec!["Tool", "Reasoning"]),
+            ],
+        }).expect("create route");
+
+        // 后端一 {Vision, Tool}（来自目录行）∩ 后端二 {Tool, Reasoning}（来自后端标记）
+        let backends = list_backends_by_route(&pool, &route.id).expect("list backends");
+        assert_eq!(capabilities_for_backends(&pool, &backends).expect("caps"), vec![Capability::Tool]);
+
+        // 目录行与后端标记都写成小写（预置目录里就有）：逐个解析，不能因为大小写整组丢掉
+        let conn = pool.get().unwrap();
+        conn.execute("UPDATE models SET capabilities = '[\"vision\",\"tool\"]' WHERE model_id = 'gpt-test'", []).unwrap();
+        conn.execute("UPDATE backends SET capabilities = '[\"vision\",\"Tool\",\"Reasoning\"]' WHERE model_id = 'missing-model'", []).unwrap();
+        drop(conn);
+        let backends = list_backends_by_route(&pool, &route.id).expect("relist");
+        let mut caps = capabilities_for_backends(&pool, &backends).expect("caps");
+        caps.sort_by_key(|c| c.as_str());
+        assert_eq!(caps, vec![Capability::Tool, Capability::Vision]);
 
         cleanup_db(&path);
     }

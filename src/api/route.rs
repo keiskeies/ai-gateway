@@ -209,14 +209,10 @@ pub async fn delete_backend(
 ) -> AppResult<HttpResponse> {
     let id = path.into_inner();
     let db = db.into_inner();
-    web::block(move || -> crate::error::AppResult<()> {
-        crate::db::route::delete_backend(&db, &id)?;
-        // 悬挂统计兜底：把历史统计中该 backend 的 backend_id 置空，保留请求数/token
-        let _ = crate::db::stats::orphan_backend_stats(&db, &id);
-        Ok(())
-    })
-    .await
-    .map_err(|e| crate::error::AppError::Internal(e.to_string()))??;
+    // 历史统计不需要任何善后：V43 起每行自带模型/平台快照，删后端不会让历史退化成 unknown
+    web::block(move || crate::db::route::delete_backend(&db, &id))
+        .await
+        .map_err(|e| crate::error::AppError::Internal(e.to_string()))??;
     cache.refresh_async().await?;
     Ok(HttpResponse::NoContent().finish())
 }

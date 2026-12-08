@@ -289,7 +289,7 @@ fn model_timeseries_hourly(
         format!(
             "SELECT
                 h.bucket AS period,
-                COALESCE(b.model_id, 'unknown') AS model_id,
+                COALESCE(b.model_id, h.model_id, 'unknown') AS model_id,
                 h.requests,
                 h.token_input,
                 h.token_output,
@@ -311,7 +311,7 @@ fn model_timeseries_hourly(
         format!(
             "SELECT
                 STRFTIME('%Y-%m-%d %H', datetime(rs.created_at, 'localtime')) AS period,
-                COALESCE(b.model_id, 'unknown') AS model_id,
+                COALESCE(b.model_id, rs.model_id, 'unknown') AS model_id,
                 COUNT(*) AS requests,
                 COALESCE(SUM(rs.token_input), 0) AS token_input,
                 COALESCE(SUM(rs.token_output), 0) AS token_output,
@@ -327,7 +327,7 @@ fn model_timeseries_hourly(
              FROM request_stats rs
              LEFT JOIN backends b ON b.id = rs.backend_id
              WHERE 1=1{extra}
-             GROUP BY period, model_id"
+             GROUP BY 1, 2"
         )
     };
     let (sql, params): (String, Vec<String>) =
@@ -357,7 +357,7 @@ fn model_timeseries_hourly(
                         UNION ALL
                         {}
                      ) u
-                     GROUP BY period, model_id",
+                     GROUP BY 1, 2",
                     hourly_select(" AND h.bucket >= ?1 AND h.bucket < ?2"),
                     detail_select(" AND rs.created_at >= ?3 AND rs.created_at < ?4"),
                     detail_select(" AND rs.created_at >= ?5 AND rs.created_at < ?6"),
@@ -391,7 +391,7 @@ fn model_timeseries_hourly(
                      FROM (
                         {}
                      ) u
-                     GROUP BY period, model_id",
+                     GROUP BY 1, 2",
                     detail_select(&cond),
                 ),
                 params,
@@ -467,7 +467,7 @@ fn model_timeseries_detail(
         r#"
         SELECT
             STRFTIME(?1, {time_expr}) AS period,
-            COALESCE(b.model_id, 'unknown') AS model_id,
+            COALESCE(b.model_id, rs.model_id, 'unknown') AS model_id,
             COUNT(*)                     AS requests,
             COALESCE(SUM(rs.token_input), 0)  AS token_input,
             COALESCE(SUM(rs.token_output), 0) AS token_output,
@@ -488,8 +488,8 @@ fn model_timeseries_detail(
         WHERE 1=1
           AND (?2 IS NULL OR rs.created_at >= ?2)
           AND (?3 IS NULL OR rs.created_at <  ?3)
-        GROUP BY period, model_id
-        ORDER BY period, model_id
+        GROUP BY 1, 2
+        ORDER BY 1, 2
         -- SQL 层硬上限：时间桶本身最多 4000 个，再乘模型数没有上界。
         -- 无 LIMIT 时全表分组结果会一次性进内存（曾经只在 Rust 侧截断）。
         LIMIT 20000
@@ -532,7 +532,7 @@ fn model_timeseries_detail(
 }
 
 /// 错误分析：非 2xx 请求按 error_type 聚合（历史悬挂/缺失归入 Unknown）。
-/// `model` 可选：按 `backends.model_id` 过滤（与性能矩阵同一口径），供大屏失败数下钻。
+/// `model` 可选：按后端模型名过滤（后端已删时用 V43 快照），与性能矩阵同一口径，供大屏失败数下钻。
 pub fn error_stats(pool: &DbPool, from: Option<&str>, to: Option<&str>, model: Option<&str>) -> AppResult<ErrorStats> {
     let conn = pool.get().map_err(|e| crate::error::AppError::Internal(e.to_string()))?;
     let range = TimeRange::parse(from, to)?;
@@ -542,11 +542,11 @@ pub fn error_stats(pool: &DbPool, from: Option<&str>, to: Option<&str>, model: O
     let model_clause = match model {
         Some(model) => {
             params.push(model.to_string());
-            " AND COALESCE(b.model_id, 'unknown') = ?"
+            " AND COALESCE(b.model_id, rs.model_id, 'unknown') = ?"
         }
         None => "",
     };
-    // request_stats 不存 model_id，模型名挂在 backends 上；矩阵也是这么 JOIN 的
+    // 模型名优先取 backends（后端还在），否则用写入时的快照；矩阵也是这么 JOIN 的
     let from_join = "FROM request_stats rs LEFT JOIN backends b ON rs.backend_id = b.id";
 
     let count_in_range = |extra: &str| -> i64 {
@@ -658,12 +658,12 @@ pub fn record(pool: &DbPool, stat: &RequestStat) -> AppResult<()> {
     // 任何不经 record_batch 的单行写路径也必须同步维护小时表，否则报表会漏数据。
     let tx = conn.transaction()?;
     {
-        let mut stmt = tx.prepare_cached("INSERT INTO request_stats (proxy_id, route_id, backend_id, status_code, latency_ms, token_input, token_output, error_type, created_at, ttft_ms, cache_read_tokens, cache_write_tokens, is_stream, api_key_id, cost, cache_savings, request_id, replayed_from, path, credits) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)")?;
+        let mut stmt = tx.prepare_cached("INSERT INTO request_stats (proxy_id, route_id, backend_id, status_code, latency_ms, token_input, token_output, error_type, created_at, ttft_ms, cache_read_tokens, cache_write_tokens, is_stream, api_key_id, cost, cache_savings, request_id, replayed_from, path, credits, model_id, platform_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)")?;
         stmt.execute(rusqlite::params![stat.proxy_id, stat.route_id, stat.backend_id, stat.status_code,
             stat.latency_ms, stat.token_input, stat.token_output, stat.error_type, stat.created_at,
             stat.ttft_ms, stat.cache_read_tokens, stat.cache_write_tokens, stat.is_stream as i64,
             stat.api_key_id, stat.cost, stat.cache_savings, stat.request_id, stat.replayed_from,
-            stat.path, stat.credits])?;
+            stat.path, stat.credits, stat.model_id, stat.platform_id])?;
     }
     upsert_hourly_aggregate(&tx, std::slice::from_ref(stat))?;
     tx.commit()?;
@@ -920,14 +920,14 @@ pub fn record_batch(
     let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO request_stats (proxy_id, route_id, backend_id, status_code, latency_ms, token_input, token_output, error_type, created_at, ttft_ms, cache_read_tokens, cache_write_tokens, is_stream, api_key_id, cost, cache_savings, request_id, replayed_from, path, credits) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+            "INSERT INTO request_stats (proxy_id, route_id, backend_id, status_code, latency_ms, token_input, token_output, error_type, created_at, ttft_ms, cache_read_tokens, cache_write_tokens, is_stream, api_key_id, cost, cache_savings, request_id, replayed_from, path, credits, model_id, platform_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
         )?;
         for s in stats {
             stmt.execute(rusqlite::params![s.proxy_id, s.route_id, s.backend_id, s.status_code,
                 s.latency_ms, s.token_input, s.token_output, s.error_type, s.created_at,
                 s.ttft_ms, s.cache_read_tokens, s.cache_write_tokens, s.is_stream as i64,
                 s.api_key_id, s.cost, s.cache_savings, s.request_id, s.replayed_from,
-                s.path, s.credits])?;
+                s.path, s.credits, s.model_id, s.platform_id])?;
         }
     }
     // 预聚合小时表：与明细同一事务双写（详见 V41 迁移注释；读端暂未切换，
@@ -986,8 +986,9 @@ fn upsert_hourly_aggregate(tx: &rusqlite::Transaction, stats: &[RequestStat]) ->
               requests, failed_requests, stream_requests,
               token_input, token_output, cache_read_tokens, cache_write_tokens,
               latency_ms_sum, ttft_ms_sum, ttft_samples,
-              cost_sum, priced_requests, cache_savings_sum, cache_savings_samples)
-         VALUES (?1,?2,?3,?4, ?5,?6,?7, ?8,?9,?10,?11, ?12,?13,?14, ?15,?16,?17,?18)
+              cost_sum, priced_requests, cache_savings_sum, cache_savings_samples,
+              model_id, platform_id)
+         VALUES (?1,?2,?3,?4, ?5,?6,?7, ?8,?9,?10,?11, ?12,?13,?14, ?15,?16,?17,?18, ?19,?20)
          ON CONFLICT(bucket, proxy_id, route_id, backend_id) DO UPDATE SET
              requests          = requests + excluded.requests,
              failed_requests   = failed_requests + excluded.failed_requests,
@@ -1003,7 +1004,10 @@ fn upsert_hourly_aggregate(tx: &rusqlite::Transaction, stats: &[RequestStat]) ->
                                       THEN cost_sum ELSE COALESCE(cost_sum, 0) + excluded.cost_sum END,
              priced_requests   = priced_requests + excluded.priced_requests,
              cache_savings_sum = cache_savings_sum + excluded.cache_savings_sum,
-             cache_savings_samples = cache_savings_samples + excluded.cache_savings_samples",
+             cache_savings_samples = cache_savings_samples + excluded.cache_savings_samples,
+             -- 快照只补空：桶里已有值时保留最早那次写入的模型/平台，历史不被后来的改名改写
+             model_id          = COALESCE(request_stats_hourly.model_id, excluded.model_id),
+             platform_id       = COALESCE(request_stats_hourly.platform_id, excluded.platform_id)",
     )?;
     for s in stats {
         // 桶：RFC3339 UTC → 服务器本地时区，取整小时（与 model_timeseries 的 datetime(...,'localtime') 同口径）
@@ -1023,6 +1027,7 @@ fn upsert_hourly_aggregate(tx: &rusqlite::Transaction, stats: &[RequestStat]) ->
             s.cost, if s.cost.is_some() { 1i64 } else { 0i64 },
             s.cache_savings.unwrap_or(0.0),
             if s.cache_savings.is_some() { 1i64 } else { 0i64 },
+            s.model_id, s.platform_id,
         ])?;
     }
     Ok(())
@@ -1193,14 +1198,14 @@ pub fn model_summaries(pool: &DbPool, from: Option<&str>, to: Option<&str>) -> A
     let conn = pool.get().map_err(|e| crate::error::AppError::Internal(e.to_string()))?;
     let range = TimeRange::parse(from, to)?;
 
-    // D 读端第二阶段：hourly 三段 UNION；维度 = model_id（经 backends 关联）。
+    // D 读端第二阶段：hourly 三段 UNION；维度 = 后端模型名，后端已删时用 V43 写入快照。
     // hourly 段与 detail 段用同一表达式（两侧都 JOIN backends，别名分别为 h/rs）
     let rows = query_dim_stats(
         &conn,
         range.from.as_deref(),
         range.to.as_deref(),
-        "COALESCE(b.model_id, 'unknown')",
-        "COALESCE(b.model_id, 'unknown')",
+        "COALESCE(b.model_id, h.model_id, 'unknown')",
+        "COALESCE(b.model_id, rs.model_id, 'unknown')",
         "LEFT JOIN backends b ON b.id = h.backend_id",
         "LEFT JOIN backends b ON b.id = rs.backend_id",
         None,
@@ -1254,7 +1259,7 @@ fn add_exact(sql: &mut String, params: &mut Vec<String>, col: &str, value: Optio
 const REQUESTS_SELECT: &str = r#"
 SELECT
     rs.id, rs.created_at,
-    COALESCE(b.model_id, 'unknown'),
+    COALESCE(b.model_id, rs.model_id, 'unknown'),
     COALESCE(p.name, 'unknown'),
     COALESCE(px.name, 'unknown'),
     rs.status_code, rs.token_input, rs.token_output, rs.latency_ms, rs.ttft_ms,
@@ -1279,7 +1284,7 @@ SELECT
 "#;
 const REQUESTS_FROM: &str = "FROM request_stats rs
     LEFT JOIN backends b ON rs.backend_id = b.id
-    LEFT JOIN platforms p ON b.platform_id = p.id
+    LEFT JOIN platforms p ON p.id = COALESCE(b.platform_id, rs.platform_id)
     LEFT JOIN proxies px ON rs.proxy_id = px.id
     LEFT JOIN api_keys ak ON rs.api_key_id = ak.id";
 /// 倒序取行：created_at 相同（同秒批量写入）时按 id 兜底
@@ -1298,7 +1303,7 @@ fn requests_order(filter: &RequestFilter) -> String {
         Some("credits") => "rs.credits",
         Some("speed") => "(CASE WHEN rs.token_output > 0 AND rs.latency_ms - COALESCE(rs.ttft_ms, 0) > 0 \
              THEN rs.token_output * 1000.0 / (rs.latency_ms - COALESCE(rs.ttft_ms, 0)) ELSE NULL END)",
-        Some("model") => "COALESCE(b.model_id, 'unknown')",
+        Some("model") => "COALESCE(b.model_id, rs.model_id, 'unknown')",
         Some("platform") => "COALESCE(p.name, 'unknown')",
         Some("proxy") => "COALESCE(px.name, 'unknown')",
         Some("apiKey") => "ak.name",
@@ -1328,8 +1333,8 @@ fn request_where(filter: &RequestFilter) -> AppResult<(String, Vec<String>)> {
     let mut where_sql = String::from(" WHERE 1=1");
     where_sql.push_str(&range.and("rs.created_at"));
     let mut params: Vec<String> = range.params().into_iter().map(|s| s.to_string()).collect();
-    add_exact(&mut where_sql, &mut params, "COALESCE(b.model_id, 'unknown')", filter.model.as_deref());
-    add_exact(&mut where_sql, &mut params, "b.platform_id", filter.platform.as_deref());
+    add_exact(&mut where_sql, &mut params, "COALESCE(b.model_id, rs.model_id, 'unknown')", filter.model.as_deref());
+    add_exact(&mut where_sql, &mut params, "COALESCE(b.platform_id, rs.platform_id)", filter.platform.as_deref());
     add_exact(&mut where_sql, &mut params, "rs.proxy_id", filter.proxy.as_deref());
     add_exact(&mut where_sql, &mut params, "rs.api_key_id", filter.api_key.as_deref());
     add_exact(&mut where_sql, &mut params, "rs.error_type", filter.error_type.as_deref());
@@ -1352,7 +1357,7 @@ fn request_where(filter: &RequestFilter) -> AppResult<(String, Vec<String>)> {
         let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
         let pattern = format!("%{escaped}%");
         where_sql.push_str(
-            " AND (b.model_id LIKE ? ESCAPE '\\' OR p.name LIKE ? ESCAPE '\\'\
+            " AND (COALESCE(b.model_id, rs.model_id) LIKE ? ESCAPE '\\' OR p.name LIKE ? ESCAPE '\\'\
              OR px.name LIKE ? ESCAPE '\\' OR ak.name LIKE ? ESCAPE '\\')",
         );
         for _ in 0..4 {
@@ -1490,6 +1495,8 @@ pub fn delete_by_proxy(pool: &DbPool, proxy_id: &str) -> AppResult<()> {
         rusqlite::params![proxy_id],
     )?;
     conn.execute("DELETE FROM request_stats WHERE proxy_id = ?1", rusqlite::params![proxy_id])?;
+    // 预聚合小时表必须跟着删：读端整小时段只读它，明细没了而桶还在，报表会继续把这些行算进去
+    conn.execute("DELETE FROM request_stats_hourly WHERE proxy_id = ?1", rusqlite::params![proxy_id])?;
     Ok(())
 }
 
@@ -1511,17 +1518,6 @@ pub fn proxy_history_impact(pool: &DbPool, proxy_id: &str) -> AppResult<ProxyHis
     Ok(ProxyHistoryImpact { requests, attempts })
 }
 
-/// backend 被删除时，将历史统计中的 backend_id 置空（悬挂），保留请求数与 token 统计。
-/// 悬挂行在模型/平台聚合中归入 'unknown'，避免口径漂移。
-pub fn orphan_backend_stats(pool: &DbPool, backend_id: &str) -> AppResult<()> {
-    let conn = pool.get().map_err(|e| crate::error::AppError::Internal(e.to_string()))?;
-    conn.execute(
-        "UPDATE request_stats SET backend_id = NULL WHERE backend_id = ?1",
-        rusqlite::params![backend_id],
-    )?;
-    Ok(())
-}
-
 /// 悬挂统计清理结果
 #[derive(serde::Serialize)]
 pub struct StatsCleanupResult {
@@ -1539,8 +1535,8 @@ pub struct StatsCleanupResult {
     pub dry_run: bool,
 }
 
-/// 清理悬挂的历史统计行：删除 request_stats 中指向已不存在 proxy / route / backend 的行。
-/// 悬挂行的 model_id / platform 聚合会显示为 'unknown'，清理后大屏数据口径恢复干净。
+/// 清理悬挂的历史统计行：删除 request_stats 中指向已不存在 proxy / route / backend 的行，
+/// 以及预聚合小时表里同口径的悬挂桶（只清明细、不清小时表，大屏会继续显示这些行）。
 /// `dry_run` 只数不删——确认弹窗要先报出行数，"不可恢复"才不是空口说。
 pub fn cleanup_dangling(pool: &DbPool, dry_run: bool) -> AppResult<StatsCleanupResult> {
     let conn = pool.get().map_err(|e| crate::error::AppError::Internal(e.to_string()))?;
@@ -1572,6 +1568,15 @@ pub fn cleanup_dangling(pool: &DbPool, dry_run: bool) -> AppResult<StatsCleanupR
         .try_into()
         .unwrap_or(0)
     };
+
+    // 预聚合小时表同口径清理：明细删掉而小时桶留着，报表（整小时段只读它）会继续把这些行算进去，
+    // 表现为"清理完大屏还是那些 unknown"。
+    if !dry_run {
+        conn.execute(
+            &format!("DELETE FROM request_stats_hourly WHERE {}", DANGLING),
+            [],
+        )?;
+    }
 
     // 明细行没了，轨迹行就是纯孤儿；一并扫掉，防止 request_attempts 单向增长。
     // 预演时按"删完悬挂行之后"的口径数：那些行此刻还在，但真要执行就会连带删掉它们。
@@ -1685,8 +1690,8 @@ pub struct StatsPurgeResult {
     pub dry_run: bool,
 }
 
-/// 删掉 `days` 天之前的请求明细与轨迹。刻意没有定时器：自动删历史数据需要用户逐次点头，
-/// 所以这里只提供"预演 → 确认 → 执行"，把删多少先说清楚。
+/// 删掉 `days` 天之前的请求明细与轨迹（连同预聚合小时表），刻意没有定时器：自动删历史数据需要
+/// 用户逐次点头，所以这里只提供"预演 → 确认 → 执行"，把删多少先说清楚。
 pub fn purge_older_than(pool: &DbPool, days: i64, dry_run: bool) -> AppResult<StatsPurgeResult> {
     if days < 1 {
         return Err(crate::error::AppError::BadRequest(
@@ -1785,6 +1790,44 @@ pub fn purge_older_than(pool: &DbPool, days: i64, dry_run: bool) -> AppResult<St
     };
 
     if !dry_run {
+        // 预聚合小时表必须同口径一起清：明细按年龄删掉后，小时桶还留着，而报表的整小时段只读
+        // 它——清理完大屏照样显示那批"已过期"的历史。整小时早于边界桶的直接删；边界那个桶里
+        // 既有被删的明细也有留下来的，只能按剩余明细整桶重算（口径与 V42 回填、upsert 一致）。
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&cutoff) {
+            let boundary = dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H").to_string();
+            tx.execute(
+                "DELETE FROM request_stats_hourly WHERE bucket <= ?1",
+                rusqlite::params![boundary],
+            )?;
+            tx.execute(
+                "INSERT INTO request_stats_hourly
+                    (bucket, proxy_id, route_id, backend_id,
+                     requests, failed_requests, stream_requests,
+                     token_input, token_output, cache_read_tokens, cache_write_tokens,
+                     latency_ms_sum, ttft_ms_sum, ttft_samples,
+                     cost_sum, priced_requests, cache_savings_sum, cache_savings_samples,
+                     model_id, platform_id)
+                 SELECT
+                    STRFTIME('%Y-%m-%d %H', DATETIME(created_at, 'localtime'))       AS bucket,
+                    proxy_id, route_id, backend_id,
+                    COUNT(*)                                                        AS requests,
+                    SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 0 ELSE 1 END) AS failed_requests,
+                    SUM(is_stream)                                                  AS stream_requests,
+                    COALESCE(SUM(token_input), 0), COALESCE(SUM(token_output), 0),
+                    COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+                    COALESCE(SUM(latency_ms), 0), COALESCE(SUM(ttft_ms), 0),
+                    COUNT(ttft_ms)                                                  AS ttft_samples,
+                    SUM(cost)                                                       AS cost_sum,
+                    COUNT(cost)                                                     AS priced_requests,
+                    COALESCE(SUM(cache_savings), 0),
+                    COUNT(cache_savings)                                            AS cache_savings_samples,
+                    MAX(model_id), MAX(platform_id)
+                 FROM request_stats
+                 WHERE STRFTIME('%Y-%m-%d %H', DATETIME(created_at, 'localtime')) = ?1
+                 GROUP BY bucket, proxy_id, route_id, backend_id",
+                rusqlite::params![boundary],
+            )?;
+        }
         tx.commit()?;
         tracing::info!(
             "Stats purge: removed {} request_stats row(s), {} attempt row(s), {} body row(s), {} header row(s), {} response row(s) older than {}",
@@ -2522,25 +2565,25 @@ pub fn proxy_stats_all(pool: &DbPool, from: Option<&str>, to: Option<&str>) -> A
 }
 
 /// 全部平台时段用量：一条 SQL，替代按 platform 逐个查询（每个平台原本 5 条）。
-/// backend 被删除后的悬挂统计行按 `platform_stats` 的口径归入 unknown，这里天然不参与分组。
+/// 后端被删后的历史行按写入时的平台快照归口（V43），不再从平台视角消失。
 pub fn platform_stats_all(pool: &DbPool, from: Option<&str>, to: Option<&str>) -> AppResult<Vec<PlatformStats>> {
     let conn = pool.get().map_err(|e| crate::error::AppError::Internal(e.to_string()))?;
     let range = TimeRange::parse(from, to)?;
 
-    // D 读端第二阶段：hourly 三段 UNION；维度 = platform（hourly 有 backend_id → backends 拿 platform_id）。
+    // D 读端第二阶段：hourly 三段 UNION；维度 = platform（后端还在就取后端的平台，否则用写入时的快照）。
     // 两侧都 JOIN backends，仅别名不同（h/rs），dim 表达式同文
     let rows = query_dim_stats(
         &conn,
         range.from.as_deref(),
         range.to.as_deref(),
-        "b.platform_id",
-        "b.platform_id",
+        "COALESCE(b.platform_id, h.platform_id)",
+        "COALESCE(b.platform_id, rs.platform_id)",
         "LEFT JOIN backends b ON b.id = h.backend_id",
         "LEFT JOIN backends b ON b.id = rs.backend_id",
         None,
     );
 
-    // platform 全名单（含零流量的，报表给 0 行）；悬挂 backend 行（platform_id 为 NULL）不归属任何平台
+    // platform 全名单（含零流量的，报表给 0 行）；连快照都拿不到的极旧行不归属任何平台
     let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     {
         let mut stmt = conn.prepare("SELECT id, name FROM platforms")?;
@@ -2552,8 +2595,9 @@ pub fn platform_stats_all(pool: &DbPool, from: Option<&str>, to: Option<&str>) -
 
     let mut stats: Vec<PlatformStats> = Vec::new();
     for (platform_id, row) in rows {
-        if platform_id.is_empty() {
-            // 悬挂 backend 的行在全部平台视角里不归属；与旧 LEFT JOIN 语义一致
+        // 空 = V43 之前的行既没有后端也没有快照；查不到名字 = 平台已删。
+        // 两种情况都无归口（报表只列现存平台），与旧 LEFT JOIN 语义一致。
+        if platform_id.is_empty() || !names.contains_key(&platform_id) {
             continue;
         }
         stats.push(PlatformStats {
@@ -2601,14 +2645,13 @@ pub fn platform_stats(pool: &DbPool, platform_id: &str, from: Option<&str>, to: 
     ).unwrap_or_default();
 
     // D 读端第二阶段：单实体也走 hourly 三段 UNION（口径与 bulk 完全一致，各段加维度过滤）。
-    // 悬挂 backend 行（platform_id 为 NULL）不归属任何平台——旧实现里显式归 "unknown"，
-    // bulk 视角则跳过 NULL，这里配合 dim = ?N 只在非悬挂行上命中，两边数字一致。
+    // 后端被删的历史行靠写入时的平台快照仍然归到这个平台（V43）。
     let rows = query_dim_stats(
         &conn,
         range.from.as_deref(),
         range.to.as_deref(),
-        "b.platform_id",
-        "b.platform_id",
+        "COALESCE(b.platform_id, h.platform_id)",
+        "COALESCE(b.platform_id, rs.platform_id)",
         "LEFT JOIN backends b ON b.id = h.backend_id",
         "LEFT JOIN backends b ON b.id = rs.backend_id",
         Some(platform_id),
@@ -2782,6 +2825,7 @@ mod tests {
             cache_savings: None,
             request_id: None, replayed_from: None,
             credits: None, path: None,
+            model_id: Some("m1".into()), platform_id: Some("pl1".into()),
         }
     }
 
@@ -2853,6 +2897,35 @@ mod tests {
             // 聚合只落了一条（good 那条），bad 被跳过
             let agg: i64 = conn.query_row("SELECT COUNT(*) FROM request_stats_hourly", [], |r| r.get(0)).unwrap();
             assert_eq!(agg, 1, "非法时间戳的行不进聚合，但整批不失败");
+        }
+        cleanup_db(&path);
+    }
+
+    /// V43：后端被删掉之后，历史行靠写入时的快照继续报出当时的模型/平台，
+    /// 而不是在模型维度退化成 'unknown'、在平台维度整行消失。
+    #[test]
+    fn deleted_backend_keeps_model_and_platform_snapshot() {
+        let (pool, path) = test_db();
+        {
+            // 平台还在、后端已删：快照里的 pl1 仍是报表里的现存平台，不该被当成幽灵行丢掉
+            pool.get().unwrap().execute(
+                "INSERT INTO platforms (id,name,type,base_url,api_key,created_at,updated_at)
+                 VALUES ('pl1','平台1','openai','http://a','k','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                [],
+            ).expect("platform");
+            // backend_id=b1 从未入库——等价于「后端删了、统计行还在」（V43 之前正是这样丢名字的）
+            let s = stat("k", Some(0.01));
+            super::record_batch(&pool, &[s], &[], &[], &[], &[]).expect("record");
+
+            let summaries = model_summaries(&pool, None, None).expect("model summaries");
+            assert_eq!(summaries.len(), 1);
+            assert_eq!(summaries[0].model_id, "m1", "后端已删也要报快照里的模型名");
+
+            let platforms = platform_stats_all(&pool, None, None).expect("platform stats");
+            assert_eq!(platforms.len(), 1);
+            assert_eq!(platforms[0].platform_id, "pl1", "平台维度同样靠快照，不回退成空");
+            assert_eq!(platforms[0].platform_name, "平台1");
+            assert_eq!(platforms[0].total_requests, 1);
         }
         cleanup_db(&path);
     }
@@ -3284,6 +3357,7 @@ mod tests {
                 cache_savings: None,
                 request_id: None, replayed_from: None,
                 credits: None, path: None,
+                model_id: Some("m1".into()), platform_id: Some("pl1".into()),
             }
         }
         let (pool, path) = test_db();

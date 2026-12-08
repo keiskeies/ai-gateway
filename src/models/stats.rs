@@ -39,6 +39,11 @@ pub struct RequestStat {
     pub path: Option<String>,
     /// 本条请求计入上游平台的积分（V24）；未启用积分/失败请求为 None。
     pub credits: Option<f64>,
+    /// 请求当时发往的上游模型名快照（V43）。后端被删/改名后历史行仍显示当时的模型，
+    /// 不再退化成 unknown——统计的模型维度因此不再依赖 backends 表还活着。
+    pub model_id: Option<String>,
+    /// 请求当时所属平台 ID 快照（V43）。后端被删后平台维度不再把这些行丢掉。
+    pub platform_id: Option<String>,
 }
 
 /// 入站请求正文，仅在 `defaults.capture_request_bodies` 开启时落库（V21）。

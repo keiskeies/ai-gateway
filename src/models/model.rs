@@ -17,6 +17,33 @@ pub enum Capability {
     Tool,
 }
 
+impl Capability {
+    /// 宽容解析：大小写不敏感、认不出来的值返回 None。
+    /// 能力在库里是 JSON 字符串数组，预置目录里就混着小写写法；逐个解析才不会因为
+    /// 一个不认识的值把整组能力丢掉（`from_str::<Vec<Capability>>` 是一损全损的）。
+    pub fn parse(raw: &str) -> Option<Capability> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reasoning" => Some(Capability::Reasoning),
+            "vision" => Some(Capability::Vision),
+            "embedding" => Some(Capability::Embedding),
+            "rerank" => Some(Capability::Rerank),
+            "tool" => Some(Capability::Tool),
+            _ => None,
+        }
+    }
+
+    /// 规范写法（PascalCase），与前端选项、`/v1/models` 报的写法一致
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Capability::Reasoning => "Reasoning",
+            Capability::Vision => "Vision",
+            Capability::Embedding => "Embedding",
+            Capability::Rerank => "Rerank",
+            Capability::Tool => "Tool",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,

@@ -4,7 +4,7 @@ use crate::error::AppResult;
 /// 本程序编译进来的表结构版本（= `run_migrations` 会跑到的最后一步）。
 /// 有单测把两者钉在一起，加迁移时不改常量就编译不过测试，不会悄悄漂移。
 /// 备份还原用的是它，而不是当前库的版本：见 `db::backup::restore`。
-pub const CURRENT_SCHEMA_VERSION: i64 = 42;
+pub const CURRENT_SCHEMA_VERSION: i64 = 43;
 
 /// 库当前的表结构版本。`_schema_version` 还没建（全新库）按 0 处理。
 /// 备份还原也要读它：版本不一致的快照不能就地假定本机代码读得懂。
@@ -470,6 +470,56 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
         )?;
         conn.execute("INSERT OR REPLACE INTO _schema_version (id, value) VALUES (1, 42)", [])?;
         tracing::info!("Database migrated to V42 (backfill request_stats_hourly from history)");
+    }
+
+    if current_version < 43 {
+        // 统计的模型/平台维度此前完全靠 `LEFT JOIN backends` 现取：删掉一个后端，它名下的
+        // 全部历史行就退化成 'unknown'（模型维度）或从平台视角消失。V43 起写入时冻结
+        // `model_id` / `platform_id` 快照，读端 `COALESCE(后端, 快照, 'unknown')`，
+        // 于是删后端、改后端都不再改写历史。
+        add_column_if_missing(conn, "request_stats", "model_id", "ALTER TABLE request_stats ADD COLUMN model_id TEXT")?;
+        add_column_if_missing(conn, "request_stats", "platform_id", "ALTER TABLE request_stats ADD COLUMN platform_id TEXT")?;
+        add_column_if_missing(conn, "request_stats_hourly", "model_id", "ALTER TABLE request_stats_hourly ADD COLUMN model_id TEXT")?;
+        add_column_if_missing(conn, "request_stats_hourly", "platform_id", "ALTER TABLE request_stats_hourly ADD COLUMN platform_id TEXT")?;
+
+        // 回填一：后端还在的行直接取后端当时的值（两列一条 UPDATE，避免扫两遍表）。
+        conn.execute_batch(
+            "UPDATE request_stats SET
+                 model_id    = (SELECT b.model_id    FROM backends b WHERE b.id = request_stats.backend_id),
+                 platform_id = (SELECT b.platform_id FROM backends b WHERE b.id = request_stats.backend_id)
+             WHERE model_id IS NULL
+               AND EXISTS (SELECT 1 FROM backends b WHERE b.id = request_stats.backend_id);
+             UPDATE request_stats_hourly SET
+                 model_id    = (SELECT b.model_id    FROM backends b WHERE b.id = request_stats_hourly.backend_id),
+                 platform_id = (SELECT b.platform_id FROM backends b WHERE b.id = request_stats_hourly.backend_id)
+             WHERE model_id IS NULL
+               AND EXISTS (SELECT 1 FROM backends b WHERE b.id = request_stats_hourly.backend_id);",
+        )?;
+
+        // 回填二：后端已被删的行只能靠尝试轨迹——`request_attempts` 记着每次尝试的
+        // backend_id / platform_id / model_id，且不随后端删除而消失。取最后一次尝试
+        // （统计行记的正是最终那次尝试的后端）。`request_id` 为空的极旧行无从恢复，保持 NULL。
+        conn.execute_batch(
+            "UPDATE request_stats SET
+                 model_id    = (SELECT a.model_id    FROM request_attempts a
+                                WHERE a.request_id = request_stats.request_id AND a.model_id IS NOT NULL
+                                ORDER BY a.attempt_no DESC LIMIT 1),
+                 platform_id = (SELECT a.platform_id FROM request_attempts a
+                                WHERE a.request_id = request_stats.request_id AND a.platform_id IS NOT NULL
+                                ORDER BY a.attempt_no DESC LIMIT 1)
+             WHERE model_id IS NULL AND request_id IS NOT NULL;
+             UPDATE request_stats_hourly SET
+                 model_id    = (SELECT a.model_id    FROM request_attempts a
+                                WHERE a.backend_id = request_stats_hourly.backend_id AND a.model_id IS NOT NULL
+                                LIMIT 1),
+                 platform_id = (SELECT a.platform_id FROM request_attempts a
+                                WHERE a.backend_id = request_stats_hourly.backend_id AND a.platform_id IS NOT NULL
+                                LIMIT 1)
+             WHERE model_id IS NULL;",
+        )?;
+
+        conn.execute("INSERT OR REPLACE INTO _schema_version (id, value) VALUES (1, 43)", [])?;
+        tracing::info!("Database migrated to V43 (request_stats model/platform snapshots)");
     }
 
     Ok(())

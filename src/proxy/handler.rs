@@ -531,26 +531,26 @@ pub async fn openai_list_models(
         let proxies = crate::db::proxy::list(&db)?;
         let mut out = Vec::new();
         for proxy in proxies {
-            let mut intersection: Option<std::collections::HashSet<String>> = None;
+            let mut capabilities: Vec<String> = Vec::new();
             // (对外暴露的思考等级, 默认等级)：取自路由（= 虚拟模型级，与 proxies 1:1）
             let mut efforts: Vec<String> = Vec::new();
             let mut default_effort: Option<String> = None;
             if let Ok(Some(route)) = crate::db::route::get_by_proxy(&db, &proxy.id) {
                 efforts = route.reasoning_efforts;
                 default_effort = route.default_effort;
+                // 能力与控制台徽标同一份解析：模型目录行 ∪ 后端手工标记，再取交集。
+                // 之前这里只读 backends.capabilities（后端编辑器里默认是空的），
+                // 于是「在模型目录里勾了 Reasoning」在公开端点上一直看不见，
+                // 连带着 reasoning 档位也整块不报（models_list 靠它决定报不报）。
                 let backends = crate::db::route::list_backends_by_route(&db, &route.id).unwrap_or_default();
-                for backend in &backends {
-                    let caps: std::collections::HashSet<String> =
-                        backend.capabilities.iter().cloned().collect();
-                    intersection = Some(match intersection {
-                        None => caps,
-                        Some(prev) => prev.intersection(&caps).cloned().collect(),
-                    });
-                }
+                capabilities = crate::db::route::capabilities_for_backends(&db, &backends)?
+                    .iter()
+                    .map(|c| c.as_str().to_string())
+                    .collect();
             }
             out.push(openai::ModelInfo {
                 name: proxy.name,
-                capabilities: intersection.map(|s| s.into_iter().collect()).unwrap_or_default(),
+                capabilities,
                 efforts,
                 default_effort,
             });
@@ -676,7 +676,7 @@ pub async fn replay_request(
 fn make_stat(
     proxy_id: &str,
     route_id: &str,
-    backend_id: &str,
+    backend: &crate::models::route::Backend,
     status_code: i32,
     latency_ms: i64,
     token_input: Option<i64>,
@@ -692,7 +692,10 @@ fn make_stat(
         id: 0,
         proxy_id: proxy_id.to_string(),
         route_id: route_id.to_string(),
-        backend_id: backend_id.to_string(),
+        backend_id: backend.id.clone(),
+        // 模型/平台快照：后端日后被删或改名，历史统计仍按当时的上游模型与平台归口
+        model_id: Some(backend.model_id.clone()),
+        platform_id: Some(backend.platform_id.clone()),
         status_code,
         latency_ms,
         token_input,
@@ -1326,7 +1329,7 @@ async fn handle_request(
                                 continue;
                             }
                             state.stats_writer.record(make_stat(
-                                &resolved_route.proxy_id, &resolved_route.route_id, &backend.id,
+                                &resolved_route.proxy_id, &resolved_route.route_id, &backend,
                                 0, start.elapsed().as_millis() as i64, None, None,
                                 Some("StreamPreFirstByte".to_string()), is_stream,
                                 api_key_id.as_deref(), &request_id, replayed_from, path,
@@ -1360,7 +1363,7 @@ async fn handle_request(
                         let mut base = make_stat(
                             &resolved_route.proxy_id,
                             &resolved_route.route_id,
-                            &backend.id,
+                            &backend,
                             200,
                             latency_ms,
                             None,
@@ -1507,7 +1510,7 @@ async fn handle_request(
                     let mut stat = make_stat(
                         &resolved_route.proxy_id,
                         &resolved_route.route_id,
-                        &backend.id,
+                        &backend,
                         200,
                         latency_ms,
                         token_input,
@@ -1639,7 +1642,7 @@ async fn handle_request(
                     state.stats_writer.record(make_stat(
                         &resolved_route.proxy_id,
                         &resolved_route.route_id,
-                        &backend.id,
+                        &backend,
                         client_status as i32,
                         latency_ms,
                         None,
@@ -1688,7 +1691,7 @@ async fn handle_request(
                 state.stats_writer.record(make_stat(
                     &resolved_route.proxy_id,
                     &resolved_route.route_id,
-                    &backend.id,
+                    &backend,
                     0,
                     latency_ms,
                     None,
@@ -3742,6 +3745,8 @@ mod tests {
             replayed_from: None,
             path: None,
             credits: None,
+            model_id: Some("m".into()),
+            platform_id: Some("pl".into()),
         }
     }
 
