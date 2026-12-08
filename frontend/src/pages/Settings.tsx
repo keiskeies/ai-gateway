@@ -42,7 +42,7 @@ const LOG_OPTIONS = [
 // 锚点顺序就是页面顺序；labelKey 复用各面板自己的标题，导航与面板不会各说一套
 const SECTIONS = [
   { id: 'server', labelKey: 'serverSettings' },
-  { id: 'defaults', labelKey: 'defaultSettings' },
+  { id: 'timeouts', labelKey: 'timeoutSettings' },
   { id: 'account', labelKey: 'accountSettings' },
   { id: 'data', labelKey: 'dataSection' },
   { id: 'transfer', labelKey: 'configExportTitle' },
@@ -56,16 +56,6 @@ const REPO_URL = 'https://github.com/keiskeies/ai-gateway'
 const ANCHOR_LAND = 60
 // 阅读线：落点再往下半格，滚过去后高亮才跟滚动位置一致
 const READING_LINE = 72
-
-function getLbOptions(locale: Locale) {
-  return [
-    { value: 'RoundRobin', label: t(locale, 'roundRobin') },
-    { value: 'WeightedRandom', label: t(locale, 'weightedRandom') },
-    { value: 'LeastConnections', label: t(locale, 'leastConnections') },
-    { value: 'Priority', label: t(locale, 'priorityMode') },
-    { value: 'LatencyBased', label: t(locale, 'latencyBased') },
-  ]
-}
 
 // 保留窗口只有四档：够覆盖"留一个季度 / 留一年"，又不诱导用户填一个会误删全部历史的数字
 function getPurgeOptions(locale: Locale) {
@@ -99,13 +89,10 @@ interface SettingsValues {
   admin_port: number
   listen_host: string
   log_level: string
-  max_retries: number
-  retry_backoff_ms: number
   request_timeout_secs: number
   stream_timeout_secs: number
   stream_idle_timeout_secs: number
   test_connection_timeout_secs: number
-  lb_strategy: string
 }
 
 const isPublicHost = (host: string) => host !== '127.0.0.1' && host !== 'localhost' && host !== '::1'
@@ -138,13 +125,10 @@ export default function Settings() {
       admin_port: 1994,
       listen_host: '127.0.0.1',
       log_level: 'info',
-      max_retries: 3,
-      retry_backoff_ms: 1000,
       request_timeout_secs: 120,
       stream_timeout_secs: 1800,
       stream_idle_timeout_secs: 90,
       test_connection_timeout_secs: 10,
-      lb_strategy: 'RoundRobin',
     },
   })
 
@@ -165,13 +149,10 @@ export default function Settings() {
       admin_port: data.admin_port ?? 1994,
       listen_host: data.listen_host ?? data.host ?? '127.0.0.1',
       log_level: data.log_level ?? 'info',
-      max_retries: data.max_retries ?? 3,
-      retry_backoff_ms: data.retry_backoff_ms ?? 1000,
       request_timeout_secs: data.request_timeout_secs ?? 120,
       stream_timeout_secs: data.stream_timeout_secs ?? 1800,
       stream_idle_timeout_secs: data.stream_idle_timeout_secs ?? 90,
-      test_connection_timeout_secs: data.test_connection_timeout_secs ?? data.test_conn_timeout_secs ?? 10,
-      lb_strategy: data.lb_strategy ?? data.default_lb_strategy ?? 'RoundRobin',
+      test_connection_timeout_secs: data.test_connection_timeout_secs ?? 10,
     }
     form.setValues(values)
     form.resetDirty(values)
@@ -505,19 +486,13 @@ export default function Settings() {
                 </div>
               </section>
 
-              <section className="console-panel console-anchor" id="set-defaults">
+              <section className="console-panel console-anchor" id="set-timeouts">
                 <div className="console-panel-head">
-                  <div className="console-panel-title">{t(locale, 'defaultSettings')}</div>
+                  <div className="console-panel-title">{t(locale, 'timeoutSettings')}</div>
                   <span className="console-panel-sub">{t(locale, 'defaults')}</span>
                 </div>
                 <div className="console-panel-body">
                   <div className="console-form-grid">
-                    <Field label={t(locale, 'maxRetries')}>
-                      <NumberInput size="xs" min={0} max={10} {...form.getInputProps('max_retries')} />
-                    </Field>
-                    <Field label={t(locale, 'retryBackoffMs')}>
-                      <NumberInput size="xs" min={100} {...form.getInputProps('retry_backoff_ms')} />
-                    </Field>
                     <Field label={t(locale, 'requestTimeoutSecs')}>
                       <NumberInput size="xs" min={1} {...form.getInputProps('request_timeout_secs')} />
                     </Field>
@@ -530,11 +505,7 @@ export default function Settings() {
                     <Field label={t(locale, 'testConnTimeoutSecs')}>
                       <NumberInput size="xs" min={1} max={120} {...form.getInputProps('test_connection_timeout_secs')} />
                     </Field>
-                    <Field full label={t(locale, 'lbStrategyDefault')}>
-                      <Select size="xs" data={getLbOptions(locale)} allowDeselect={false} {...form.getInputProps('lb_strategy')} />
-                    </Field>
                   </div>
-                  <div className="console-note">{t(locale, 'lbStrategyDefaultDesc')}</div>
                 </div>
               </section>
             </div>

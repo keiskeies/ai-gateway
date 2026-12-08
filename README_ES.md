@@ -108,7 +108,7 @@ Todas las capturas son de la aplicación de escritorio actual (tema oscuro).
 <p align="center">
   <img src="doc/console-settings.png" width="92%" alt="Ajustes" />
 </p>
-<p align="center"><em>Ajustes — puerto y dirección de escucha, valores por defecto de la política de peticiones, seguridad de la cuenta, estadísticas de datos (filas / trazas de intentos / alertas / filas huérfanas / retención de cuerpos de petición), exportación e importación de configuración, y copia de seguridad y restauración completas de la base</em></p>
+<p align="center"><em>Ajustes — puerto y dirección de escucha, ajustes de tiempo de espera, seguridad de la cuenta, estadísticas de datos (filas / trazas de intentos / alertas / filas huérfanas / retención de cuerpos de petición), exportación e importación de configuración, y copia de seguridad y restauración completas de la base</em></p>
 
 </details>
 
@@ -472,9 +472,6 @@ path = "data/ai-gateway.db"
 encrypt_key = "ai-gateway-default-key-change-me"  # cámbiala
 
 [defaults]
-lb_strategy = "RoundRobin"
-max_retries = 2
-retry_backoff_ms = 500
 request_timeout_secs = 120
 stream_timeout_secs = 1800
 test_connection_timeout_secs = 10

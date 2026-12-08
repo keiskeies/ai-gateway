@@ -66,9 +66,6 @@ path = "data/ai-gateway.db"
 encrypt_key = "e2e-only-key-not-for-production"
 
 [defaults]
-lb_strategy = "RoundRobin"
-max_retries = 2
-retry_backoff_ms = 500
 request_timeout_secs = 120
 stream_timeout_secs = 1800
 test_connection_timeout_secs = 10

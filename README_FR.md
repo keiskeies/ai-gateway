@@ -108,7 +108,7 @@ Toutes les captures proviennent de l'application de bureau actuelle (thème somb
 <p align="center">
   <img src="doc/console-settings.png" width="92%" alt="Réglages" />
 </p>
-<p align="center"><em>Réglages — port et adresse d'écoute, valeurs par défaut de la politique de requête, sécurité du compte, statistiques de données (lignes / traces de tentatives / alertes / lignes orphelines / rétention des corps de requête), export et import de configuration, sauvegarde et restauration complètes de la base</em></p>
+<p align="center"><em>Réglages — port et adresse d'écoute, réglages des délais d'attente, sécurité du compte, statistiques de données (lignes / traces de tentatives / alertes / lignes orphelines / rétention des corps de requête), export et import de configuration, sauvegarde et restauration complètes de la base</em></p>
 
 </details>
 
@@ -472,9 +472,6 @@ path = "data/ai-gateway.db"
 encrypt_key = "ai-gateway-default-key-change-me"  # à modifier
 
 [defaults]
-lb_strategy = "RoundRobin"
-max_retries = 2
-retry_backoff_ms = 500
 request_timeout_secs = 120
 stream_timeout_secs = 1800
 test_connection_timeout_secs = 10

@@ -108,7 +108,7 @@ All screenshots are from the current desktop app (dark theme).
 <p align="center">
   <img src="doc/console-settings.png" width="92%" alt="Settings" />
 </p>
-<p align="center"><em>Settings — port and bind address, request-policy defaults, account security, data statistics (rows / attempt traces / alerts / dangling rows / body retention), config export &amp; import, and whole-database backup and restore</em></p>
+<p align="center"><em>Settings — port and bind address, timeout settings, account security, data statistics (rows / attempt traces / alerts / dangling rows / body retention), config export &amp; import, and whole-database backup and restore</em></p>
 
 </details>
 
@@ -472,9 +472,6 @@ path = "data/ai-gateway.db"
 encrypt_key = "ai-gateway-default-key-change-me"  # change this
 
 [defaults]
-lb_strategy = "RoundRobin"
-max_retries = 2
-retry_backoff_ms = 500
 request_timeout_secs = 120
 stream_timeout_secs = 1800
 test_connection_timeout_secs = 10

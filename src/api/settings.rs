@@ -13,9 +13,6 @@ pub struct ConfigResponse {
     pub admin_port: u16,
     pub host: String,
     pub log_level: String,
-    pub lb_strategy: String,
-    pub max_retries: u32,
-    pub retry_backoff_ms: u64,
     pub request_timeout_secs: u64,
     pub stream_timeout_secs: u64,
     pub stream_idle_timeout_secs: u64,
@@ -30,9 +27,6 @@ pub struct UpdateConfigRequest {
     pub admin_port: Option<u16>,
     pub host: Option<String>,
     pub log_level: Option<String>,
-    pub lb_strategy: Option<String>,
-    pub max_retries: Option<u32>,
-    pub retry_backoff_ms: Option<u64>,
     pub request_timeout_secs: Option<u64>,
     pub stream_timeout_secs: Option<u64>,
     pub stream_idle_timeout_secs: Option<u64>,
@@ -48,9 +42,6 @@ impl From<&AppConfig> for ConfigResponse {
             admin_port: cfg.server.admin_port,
             host: cfg.server.host.clone(),
             log_level: cfg.server.log_level.clone(),
-            lb_strategy: cfg.defaults.lb_strategy.clone(),
-            max_retries: cfg.defaults.max_retries,
-            retry_backoff_ms: cfg.defaults.retry_backoff_ms,
             request_timeout_secs: cfg.defaults.request_timeout_secs,
             stream_timeout_secs: cfg.defaults.stream_timeout_secs,
             stream_idle_timeout_secs: cfg.defaults.stream_idle_timeout_secs,
@@ -90,18 +81,6 @@ pub async fn update_config(
             cfg.server.log_level = level.clone();
             need_save = true;
         }
-        if let Some(ref strategy) = body.lb_strategy {
-            cfg.defaults.lb_strategy = strategy.clone();
-            need_save = true;
-        }
-        if let Some(retries) = body.max_retries {
-            cfg.defaults.max_retries = retries;
-            need_save = true;
-        }
-        if let Some(backoff) = body.retry_backoff_ms {
-            cfg.defaults.retry_backoff_ms = backoff;
-            need_save = true;
-        }
         if let Some(timeout) = body.request_timeout_secs {
             cfg.defaults.request_timeout_secs = timeout;
             need_save = true;
@@ -114,11 +93,6 @@ pub async fn update_config(
             cfg.defaults.stream_idle_timeout_secs = timeout.max(1);
             need_save = true;
         }
-        if let Some(timeout) = body.test_connection_timeout_secs {
-            cfg.defaults.test_connection_timeout_secs = timeout;
-            need_save = true;
-        }
-
         if let Some(timeout) = body.test_connection_timeout_secs {
             cfg.defaults.test_connection_timeout_secs = timeout;
             need_save = true;

@@ -108,7 +108,7 @@ AI Gateway 把这些放进一个本地进程：**一个入口、一套 Key、一
 <p align="center">
   <img src="doc/console-settings.png" width="92%" alt="设置" />
 </p>
-<p align="center"><em>设置 — 服务端口与监听地址、请求策略默认值、账号安全、数据统计（行数 / 尝试轨迹 / 告警 / 悬空行 / 正文留存）、配置导出导入、整库备份与恢复</em></p>
+<p align="center"><em>设置 — 服务端口与监听地址、超时设置、账号安全、数据统计（行数 / 尝试轨迹 / 告警 / 悬空行 / 正文留存）、配置导出导入、整库备份与恢复</em></p>
 
 </details>
 
@@ -472,9 +472,6 @@ path = "data/ai-gateway.db"
 encrypt_key = "ai-gateway-default-key-change-me"  # 请修改
 
 [defaults]
-lb_strategy = "RoundRobin"
-max_retries = 2
-retry_backoff_ms = 500
 request_timeout_secs = 120
 stream_timeout_secs = 1800
 test_connection_timeout_secs = 10

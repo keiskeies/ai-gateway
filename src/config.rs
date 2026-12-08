@@ -62,9 +62,6 @@ pub struct SecurityConfig {
 
 #[derive(Debug, Clone)]
 pub struct DefaultsConfig {
-    pub lb_strategy: String,
-    pub max_retries: u32,
-    pub retry_backoff_ms: u64,
     pub request_timeout_secs: u64,
     /// 流式请求的超时上限：长生成/推理模型常超过 request_timeout，单独放宽
     pub stream_timeout_secs: u64,
@@ -335,9 +332,6 @@ impl Default for AppConfig {
                 encrypt_key: "ai-gateway-default-key-change-me".to_string(),
             },
             defaults: DefaultsConfig {
-                lb_strategy: "RoundRobin".to_string(),
-                max_retries: 2,
-                retry_backoff_ms: 500,
                 request_timeout_secs: 120,
                 stream_timeout_secs: 1800,
                 stream_idle_timeout_secs: 90,
@@ -393,15 +387,9 @@ impl AppConfig {
                         // 老 config.toml 里留着这一行会被当作未知键忽略，不会报错。
                     }
                     if let Some(def) = value.get("defaults") {
-                        if let Some(v) = def.get("lb_strategy").and_then(|v| v.as_str()) {
-                            config.defaults.lb_strategy = v.to_string();
-                        }
-                        if let Some(v) = def.get("max_retries").and_then(|v| v.as_integer()) {
-                            config.defaults.max_retries = v as u32;
-                        }
-                        if let Some(v) = def.get("retry_backoff_ms").and_then(|v| v.as_integer()) {
-                            config.defaults.retry_backoff_ms = v as u64;
-                        }
+                        // lb_strategy / max_retries / retry_backoff_ms 已删除：运行时只认
+                        // routes 表里的路由级配置，这几个全局默认值从来没有被读取过。
+                        // 老 config.toml 里留着它们会被当作未知键忽略。
                         if let Some(v) = def.get("request_timeout_secs").and_then(|v| v.as_integer()) {
                             config.defaults.request_timeout_secs = v as u64;
                         }
@@ -485,9 +473,6 @@ path = "{}"
 encrypt_key = "{}"
 
 [defaults]
-lb_strategy = "{}"
-max_retries = {}
-retry_backoff_ms = {}
 request_timeout_secs = {}
 stream_timeout_secs = {}
 stream_idle_timeout_secs = {}
@@ -498,9 +483,6 @@ auto_purge_days = {}
 "#,
             self.database.path.display(),
             self.security.encrypt_key,
-            self.defaults.lb_strategy,
-            self.defaults.max_retries,
-            self.defaults.retry_backoff_ms,
             self.defaults.request_timeout_secs,
             self.defaults.stream_timeout_secs,
             self.defaults.stream_idle_timeout_secs,
